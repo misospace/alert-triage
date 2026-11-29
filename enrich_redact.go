@@ -612,7 +612,7 @@ func judgeSingleSegment(seg string) (string, bool) {
 // whole-value arms, but here the whole run already declined, so nobody
 // else will come for it) — and a residue that carries separator-split
 // credential pieces loses the pieces that decode while its prose pieces
-// stay readable, the granularity judgeTail already answers for. The glue
+// stay readable, the granularity judgeResiduePieces already answers for. The glue
 // beyond the trimmed candidate is already off it and goes with the
 // redaction, as it does for a wholesale one.
 //
@@ -686,19 +686,29 @@ func cutCredentialBeforeResidue(trimmed string) (string, bool) {
 	return "[REDACTED]" + rest, true
 }
 
-// judgeResiduePieces judges the separator-split pieces of a residue at the
-// granularity judgeTail answers for (#217): a piece that decodes goes
-// whole, a piece that cannot be told apart from a file name that decodes
-// stays. A piece that carries the #263 shape one piece down — a decodable
-// credential head the gate cannot separate from the prose behind it —
-// loses the head and keeps the prose, the same cut the residue's segment
-// got at segment granularity. The pieces are split on the same separators
-// judgeTail splits on, and a percent-encoded separator is copied as the
-// three bytes its token names, for the reason judgeTail's comment records.
+// judgeResiduePieces judges the separator-split pieces of a residue, and of
+// a declined match's tail, at piece granularity (#217): a piece that decodes
+// goes whole, a piece that cannot be told apart from a file name that
+// decodes stays. A piece that carries the #263 shape one piece down — a
+// decodable credential head the gate cannot separate from the prose behind
+// it — loses the head and keeps the prose, the same cut the residue's
+// segment got at segment granularity. The pieces are split by hand, not with
+// basicAuthCredentialRun, for the same reason the scheme pass captures the
+// encoded separators apart from its word chain: a token's hex digits would
+// glue onto the run behind a percent-encoded separator ("%3DdXNlcjpwYXNz"
+// reads as one run) and break the candidate's decode, so material behind a
+// percent-encoded glue survived.
 func judgeResiduePieces(residue string) string {
 	var out strings.Builder
 	for i := 0; i < len(residue); {
 		if c := residue[i]; c == '.' || c == '%' || c == '=' {
+			// Glue: a dot and an equals sign separate tokens (the latter
+			// is a separator a key=value join placed before the piece
+			// behind it, not padding — the word chain stops at one for
+			// the same reason, issue #224), and a token's hex digits are
+			// what a percent-encoded separator looks like to the next
+			// pass ("%3D" names "="); all are copied verbatim and start
+			// no piece, so the pieces behind them keep their own decode.
 			if c == '%' && i+2 < len(residue) && isHexDigit(residue[i+1]) && isHexDigit(residue[i+2]) {
 				out.WriteString(residue[i : i+3])
 				i += 3
@@ -983,85 +993,6 @@ func cutCredentialBeforeProse(seg string) (string, bool) {
 	return "", false
 }
 
-// judgeTail redacts the credential material a captured tail carries
-// (#226). A match the decode test declines leaves its tail in play raw,
-// and no later pass can read a credential that sits before the scheme
-// word the pass looks for first, so the tail's material survived every
-// pass and reached the digest. Judging it on the way out replaces every
-// piece of credential alphabet that decodes to a user:password pair with
-// "[REDACTED]". Inside a tail a piece that decodes to a credential cannot
-// be told apart from a file name that decodes to one, so the piece goes
-// whole — the trade-off #217 accepted for the re-emission path, at piece
-// granularity. A piece that does not decode whole but starts with a
-// credential the gate cannot separate from the prose behind it loses that
-// head and keeps the prose (#263), the same cut the segment judge answers
-// for one level down. The glue between pieces (dots, equals signs, percent
-// tokens) and the pieces that decode to nothing survive: prose, file
-// names and the separator context later passes may still need stay readable, which is
-// why the pieces are judged instead of redacting the interior wholesale.
-// The pieces are split by hand, not with basicAuthCredentialRun, for the
-// same reason the scheme pass captures the encoded separators apart from
-// its word chain: a token's hex digits would glue onto the run behind a
-// percent-encoded separator ("%3DdXNlcjpwYXNz" reads as one run) and
-// break the candidate's decode, so material behind a percent-encoded
-// glue survived.
-func judgeTail(tail string) string {
-	var out strings.Builder
-	for i := 0; i < len(tail); {
-		if c := tail[i]; c == '.' || c == '%' || c == '=' {
-			// Glue: a dot and an equals sign separate tokens (the latter
-			// is a separator a key=value join placed before the piece
-			// behind it, not padding — the word chain stops at one for
-			// the same reason, issue #224), and a token's hex digits are
-			// what a percent-encoded separator looks like to the next
-			// pass ("%3D" names "="); all are copied verbatim and start
-			// no piece, so the pieces behind them keep their own decode.
-			if c == '%' && i+2 < len(tail) && isHexDigit(tail[i+1]) && isHexDigit(tail[i+2]) {
-				out.WriteString(tail[i : i+3])
-				i += 3
-				continue
-			}
-			out.WriteByte(c)
-			i++
-			continue
-		}
-		end := i
-		for end < len(tail) {
-			if c := tail[end]; c == '.' || c == '%' || c == '=' {
-				break
-			}
-			end++
-		}
-		if decodesToBasicCredential(tail[i:end]) {
-			out.WriteString("[REDACTED]")
-		} else if n, ok := credentialRunBoundary(tail[i:end]); ok {
-			// A piece the gate refuses whole can still start with a
-			// credential the gate cannot separate from the prose behind
-			// it (#263) — the same shape one piece down. The head goes
-			// and the prose behind it stays, the same cut the segment
-			// judge answers for. What is behind the head is judged
-			// rather than trusted to be prose: it can hold a second
-			// credential the head's decode swallowed into its own
-			// bytes (issue #267), and re-emitting it unjudged strands
-			// that credential behind the redaction's brackets.
-			out.WriteString("[REDACTED]" + judgeResiduePieces(tail[i+n:end]))
-		} else if start, stop, ok := credentialSuffixBoundary(tail[i:end]); ok {
-			// The head does not decode, but a credential starts
-			// behind it (issue #267): the head stays readable
-			// and only the credential goes. What is behind
-			// the credential is judged too — the password
-			// stops at the first byte that is not password
-			// material, and a second credential can start
-			// there.
-			out.WriteString(tail[i:i+start] + "[REDACTED]" + judgeResiduePieces(tail[i+stop:end]))
-		} else {
-			out.WriteString(tail[i:end])
-		}
-		i = end
-	}
-	return out.String()
-}
-
 // isHexDigit reports whether c is one of the hex digits a
 // percent-encoded token's second and third bytes are made of.
 func isHexDigit(c byte) bool {
@@ -1096,7 +1027,7 @@ func stripBasicAuth(s string) string {
 	// refused — so the credential material outside the inert
 	// "[REDACTED]" tokens strictly drops on every mutating pass and no pass
 	// can re-create work. Declined-match tails are also judged by
-	// judgeTail before any credential-bearing pieces can be re-emitted, and
+	// judgeResiduePieces before any credential-bearing pieces can be re-emitted, and
 	// a declined join arm replaces a gate-passing segment with
 	// "[REDACTED]" plus only what cutGluedSchemeWord would re-emit — the
 	// split word and a strict subset of the segment — so neither arm can
@@ -1217,7 +1148,7 @@ func redactBasicHeader(s string) string {
 					if tail != "" && tailEndsInSchemeWord.MatchString(tail) {
 						out.WriteString(safeTail(tail))
 					} else {
-						out.WriteString(judgeTail(tail))
+						out.WriteString(judgeResiduePieces(tail))
 					}
 					pos += loc[1]
 					continue
@@ -1237,7 +1168,7 @@ func redactBasicHeader(s string) string {
 			// separator is never a piece either gate reaches (#246); its
 			// segments faced the gate above, as the scheme core's do (#238).
 			if tail != "" {
-				if judged := judgeTail(tail); judged != tail {
+				if judged := judgeResiduePieces(tail); judged != tail {
 					out.WriteString(s[pos : pos+loc[8]])
 					out.WriteString(joined)
 					out.WriteString(judged)
@@ -1415,7 +1346,7 @@ func redactBasicScheme(s string) string {
 				if tail != "" && tailEndsInSchemeWord.MatchString(tail) {
 					out.WriteString(safeTail(tail))
 				} else {
-					out.WriteString(judgeTail(tail))
+					out.WriteString(judgeResiduePieces(tail))
 				}
 				pos += loc[1]
 				continue
@@ -1440,7 +1371,7 @@ func redactBasicScheme(s string) string {
 			// core in play, as it can be the next credential's own scheme
 			// word (see above).
 			if tail != "" {
-				if judged := judgeTail(tail); judged != tail {
+				if judged := judgeResiduePieces(tail); judged != tail {
 					out.WriteString(core)
 					out.WriteString(judged)
 					pos += loc[1]
