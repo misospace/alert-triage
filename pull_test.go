@@ -819,6 +819,62 @@ func TestFindOpenPRPaginatesPastFirstPage(t *testing.T) {
 	}
 }
 
+func TestFindOpenPRStopsOnNonAdvancingPagination(t *testing.T) {
+	// The recurrence dedup must not spin on a pinned, backwards, or
+	// query-stripped rel="next" (the 20-page bound only catches increasing
+	// numbers): it stops on the first such header and fails closed to "no
+	// existing PR".
+	tests := []struct {
+		name    string
+		next    func(page int) string
+		wantReq int32
+	}{
+		{
+			name:    "pinned at page 1",
+			next:    func(int) string { return `<https://api.example/pulls?page=1>; rel="next"` },
+			wantReq: 1,
+		},
+		{
+			name: "page 2 advertises page 1",
+			next: func(page int) string {
+				if page == 1 {
+					return `<https://api.example/pulls?page=2>; rel="next"`
+				}
+				return `<https://api.example/pulls?page=1>; rel="next"`
+			},
+			wantReq: 2,
+		},
+		{
+			name:    "query stripped",
+			next:    func(int) string { return `<https://api.example/pulls>; rel="next"` },
+			wantReq: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := gets.Add(1)
+				w.Header().Set("Link", tt.next(int(n)))
+				_ = json.NewEncoder(w).Encode([]ghPR{{Number: 1, State: "open", Body: "unrelated PR"}})
+			}))
+			defer srv.Close()
+			gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+			// Bounded so a regression that spins fails the test instead of
+			// hanging it until the package timeout.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got, err := gh.findOpenPR(ctx, "sig-x")
+			if err != nil || got != nil {
+				t.Fatalf("want (nil, nil) from a stopped scan, got (%v, %v)", got, err)
+			}
+			if gets.Load() != tt.wantReq {
+				t.Fatalf("expected %d requests, got %d", tt.wantReq, gets.Load())
+			}
+		})
+	}
+}
+
 func TestGetFileRejectsNonFileTypes(t *testing.T) {
 	// The Contents API reports "symlink" for symlinks (with content holding
 	// the target *path*, not the target's file), "dir" and "submodule" for
@@ -1210,7 +1266,7 @@ func TestListPRsCapsOverSizeResponse(t *testing.T) {
 	defer srv.Close()
 
 	g := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
-	_, _, err := g.listPRs(context.Background(), 1, 50)
+	_, _, _, err := g.listPRs(context.Background(), 1, 50)
 	if err == nil {
 		t.Fatal("expected error for over-cap response, got nil")
 	}
@@ -1401,6 +1457,29 @@ func TestCountMarkerPRsRejectsNonAdvancingPagination(t *testing.T) {
 				t.Fatalf("expected %d requests, got %d", tt.wantReq, gets.Load())
 			}
 		})
+	}
+}
+
+func TestCountMarkerPRsRejectsUnusableNextURL(t *testing.T) {
+	// A Link header advertising rel="next" whose URL carries no usable page
+	// number (e.g. a proxy stripped the query string) must not read as end of
+	// pages: the scan would return a silently truncated count and reset the
+	// cap. It must fail loud after the first such page, like non-advancing
+	// pagination does.
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		w.Header().Set("Link", `<https://api.example/pulls>; rel="next"`)
+		_ = json.NewEncoder(w).Encode([]ghPR{{Body: fmt.Sprintf(prMarker, "today"), CreatedAt: time.Date(2026, 8, 19, 10, 0, 0, 0, time.UTC)}})
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+	n, err := gh.countMarkerPRsCreatedSince(context.Background(), time.Date(2026, 8, 19, 0, 0, 0, 0, time.UTC))
+	if err == nil || !strings.Contains(err.Error(), "no usable page number") {
+		t.Fatalf("want an unusable-rel-next error, got (%d, %v)", n, err)
+	}
+	if gets.Load() != 1 {
+		t.Fatalf("expected the scan to stop after 1 request, got %d", gets.Load())
 	}
 }
 

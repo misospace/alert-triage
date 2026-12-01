@@ -586,7 +586,7 @@ func (g *gitHubClient) findOpenPR(ctx context.Context, sig string) (*ghPR, error
 	marker := fmt.Sprintf(prMarker, sig)
 	page := 1
 	for {
-		prs, next, err := g.listPRs(ctx, page, 100)
+		prs, next, hasNext, err := g.listPRs(ctx, page, 100)
 		if err != nil {
 			return nil, err
 		}
@@ -595,7 +595,14 @@ func (g *gitHubClient) findOpenPR(ctx context.Context, sig string) (*ghPR, error
 				return &prs[i], nil
 			}
 		}
-		if next == 0 {
+		if !hasNext {
+			return nil, nil
+		}
+		// A non-advancing rel="next" (pinned, backwards, or page-less) would
+		// spin the scan until the delivery deadline; fail closed to "no
+		// existing PR" — a duplicate proposal beats a spun flush — visibly.
+		if next <= page {
+			logf("github-pr: open-PR scan stopped at page %d: rel=next did not advance (%d)", page, next)
 			return nil, nil
 		}
 		page = next
@@ -608,7 +615,7 @@ func (g *gitHubClient) findOpenPR(ctx context.Context, sig string) (*ghPR, error
 // listPRsByCreatedDesc returns one page of PRs across every state, newest
 // first. state=all matters: a PR created today and already merged or closed
 // still spent the day's budget, so the cap count must see it.
-func (g *gitHubClient) listPRsByCreatedDesc(ctx context.Context, page, perPage int) ([]ghPR, int, error) {
+func (g *gitHubClient) listPRsByCreatedDesc(ctx context.Context, page, perPage int) ([]ghPR, int, bool, error) {
 	u, _ := url.Parse(g.apiURL + "/repos/" + g.repo + "/pulls")
 	q := u.Query()
 	q.Set("state", "all")
@@ -618,11 +625,11 @@ func (g *gitHubClient) listPRsByCreatedDesc(ctx context.Context, page, perPage i
 	q.Set("page", fmt.Sprintf("%d", page))
 	u.RawQuery = q.Encode()
 	var raw []ghPR
-	next, err := g.listPage(ctx, u.String(), "github pr list by created", nil, &raw)
+	next, hasNext, err := g.listPage(ctx, u.String(), "github pr list by created", nil, &raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-	return raw, next, nil
+	return raw, next, hasNext, nil
 }
 
 // countMarkerPRsCreatedSince counts PRs authored by this arm (body carries
@@ -636,15 +643,13 @@ func (g *gitHubClient) listPRsByCreatedDesc(ctx context.Context, page, perPage i
 // header that does not advance (the page just fetched, or a lower one,
 // advertised as rel="next") would pin the scan on one page until the caller's
 // context expires, because the page bound only catches increasing numbers —
-// so it fails loud like the truncation. next == 0 is assumed to mean "no
-// more pages"; a Link header stripped of its query string would therefore
-// silently under-count rather than error, which is parseNextPage's shared
-// ambiguity, tracked for the whole PR arm in #386.
+// so it fails loud like the truncation, as does a rel="next" with no usable
+// page number, which must never read as end of pages here.
 func (g *gitHubClient) countMarkerPRsCreatedSince(ctx context.Context, since time.Time) (int, error) {
 	count := 0
 	page := 1
 	for {
-		prs, next, err := g.listPRsByCreatedDesc(ctx, page, 100)
+		prs, next, hasNext, err := g.listPRsByCreatedDesc(ctx, page, 100)
 		if err != nil {
 			return 0, err
 		}
@@ -659,8 +664,11 @@ func (g *gitHubClient) countMarkerPRsCreatedSince(ctx context.Context, since tim
 				count++
 			}
 		}
-		if next == 0 {
+		if !hasNext {
 			return count, nil
+		}
+		if next == 0 {
+			return 0, fmt.Errorf(`github pr count: page %d advertises rel="next" with no usable page number`, page)
 		}
 		if next <= page {
 			return 0, fmt.Errorf("github pr count: page %d advertises next %d; pagination did not advance", page, next)
@@ -672,10 +680,10 @@ func (g *gitHubClient) countMarkerPRsCreatedSince(ctx context.Context, since tim
 	}
 }
 
-// listPRs returns one page of open PRs and the next page number (0 when the
-// Link header carries no rel="next"), mirroring the issue lister so both dedup
-// scans paginate identically.
-func (g *gitHubClient) listPRs(ctx context.Context, page, perPage int) ([]ghPR, int, error) {
+// listPRs returns one page of open PRs plus the rel="next" page number and its
+// presence flag, mirroring the issue lister so both dedup scans paginate
+// identically.
+func (g *gitHubClient) listPRs(ctx context.Context, page, perPage int) ([]ghPR, int, bool, error) {
 	u, _ := url.Parse(g.apiURL + "/repos/" + g.repo + "/pulls")
 	q := u.Query()
 	q.Set("state", "open")
@@ -683,11 +691,11 @@ func (g *gitHubClient) listPRs(ctx context.Context, page, perPage int) ([]ghPR, 
 	q.Set("page", fmt.Sprintf("%d", page))
 	u.RawQuery = q.Encode()
 	var raw []ghPR
-	next, err := g.listPage(ctx, u.String(), "github pr list", nil, &raw)
+	next, hasNext, err := g.listPage(ctx, u.String(), "github pr list", nil, &raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-	return raw, next, nil
+	return raw, next, hasNext, nil
 }
 
 // openPR lands the patched full file on the deterministic branch and opens the

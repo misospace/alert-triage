@@ -398,7 +398,7 @@ func (g *gitHubClient) findOpenIssue(ctx context.Context, sig string) (*ghIssue,
 	marker := fmt.Sprintf(signatureMarker, sig)
 	page := 1
 	for {
-		issues, next, err := g.listIssues(ctx, page, 100, "open")
+		issues, next, hasNext, err := g.listIssues(ctx, page, 100, "open")
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +407,13 @@ func (g *gitHubClient) findOpenIssue(ctx context.Context, sig string) (*ghIssue,
 				return &issues[i], nil
 			}
 		}
-		if next == 0 {
+		if !hasNext {
+			return nil, nil
+		}
+		// A non-advancing rel="next" (pinned, backwards, or page-less) would
+		// spin the scan until the context expires; stop as if not found.
+		if next <= page {
+			logf("github: open-issue scan stopped at page %d: rel=next did not advance (%d)", page, next)
 			return nil, nil
 		}
 		page = next
@@ -431,45 +437,48 @@ const ghListBodyCap = metricsBodyCap
 const ghSmallBodyCap = 64 << 10
 
 // listPage fetches one page of a paginated GitHub list endpoint, decodes the
-// reply into out, and returns the Link header's rel="next" page number (0
-// when there is none). The issue and PR listers share this read: each one
-// differs only in the query it builds and how it walks the rows, so the
-// request, the body cap and the pagination parse live here once.
+// reply into out, and returns the Link header's rel="next" page number with
+// the presence flag parseNextPage derives: a rel="next" without a usable page
+// number reads as (0, true), never as end of pages. The issue and PR listers
+// share this read: each one differs only in the query it builds and how it
+// walks the rows, so the request, the body cap and the pagination parse live
+// here once.
 //
 // label prefixes both the status error and the wrapped read error, so every
 // caller keeps the message it produced before. notFound, when non-nil, is
 // the error returned for a 404 in place of the status error: the /issues
 // endpoint's 404 means this token cannot see the repository at all, which is
 // worth saying in its own words.
-func (g *gitHubClient) listPage(ctx context.Context, rawURL, label string, notFound error, out any) (int, error) {
+func (g *gitHubClient) listPage(ctx context.Context, rawURL, label string, notFound error, out any) (int, bool, error) {
 	resp, err := g.doRequest(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound && notFound != nil {
-		return 0, notFound
+		return 0, false, notFound
 	}
 	if resp.StatusCode >= 300 {
-		return 0, githubStatusError(label, resp)
+		return 0, false, githubStatusError(label, resp)
 	}
 	body, err := readCappedBody(resp.Body, ghListBodyCap)
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w", label, err)
+		return 0, false, fmt.Errorf("%s: %w", label, err)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if link := resp.Header.Get("Link"); link != "" {
-		return parseNextPage(link), nil
+		n, hasNext := parseNextPage(link)
+		return n, hasNext, nil
 	}
-	return 0, nil
+	return 0, false, nil
 }
 
 // listIssues returns one page of issues. The custom media type asks for the
 // issues' labels inline so we don't have to fan out a second request per row
 // just to compute the severity-change check.
-func (g *gitHubClient) listIssues(ctx context.Context, page, perPage int, state string) ([]ghIssue, int, error) {
+func (g *gitHubClient) listIssues(ctx context.Context, page, perPage int, state string) ([]ghIssue, int, bool, error) {
 	u, _ := url.Parse(g.apiURL + "/repos/" + g.repo + "/issues")
 	q := u.Query()
 	q.Set("state", state)
@@ -480,9 +489,9 @@ func (g *gitHubClient) listIssues(ctx context.Context, page, perPage int, state 
 
 	var raw []ghIssue
 	notFound := fmt.Errorf("github: repo %q not found or token lacks access", g.repo)
-	next, err := g.listPage(ctx, u.String(), "github list", notFound, &raw)
+	next, hasNext, err := g.listPage(ctx, u.String(), "github list", notFound, &raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	// The /issues endpoint also returns pull requests; drop them on the
 	// pull_request discriminator, never on body content. The marker search
@@ -498,28 +507,34 @@ func (g *gitHubClient) listIssues(ctx context.Context, page, perPage int, state 
 		}
 		issues = append(issues, i)
 	}
-	return issues, next, nil
+	return issues, next, hasNext, nil
 }
 
 // parseNextPage extracts the next page number from a GitHub Link header by
 // reading the URL parseLinkNext returns, so the issue and PR pagination
-// scans and the commit-file scan read the same header the same way.
-func parseNextPage(link string) int {
+// scans read the same header the same way. The bool reports whether the
+// header advertised any rel="next" at all: (0, false) is end of pages, while
+// (0, true) is a rel="next" whose URL carries no usable page number (query
+// stripped, unparseable, or page <= 0). Callers must never read (0, true) as
+// end of pages; a scan cannot safely continue without a page to continue to.
+func parseNextPage(link string) (int, bool) {
 	href := parseLinkNext(link)
 	if href == "" {
-		return 0
+		return 0, false
 	}
 	u, err := url.Parse(href)
 	if err != nil {
-		return 0
+		return 0, true
 	}
 	page := u.Query().Get("page")
 	if page == "" {
-		return 0
+		return 0, true
 	}
 	var n int
-	fmt.Sscanf(page, "%d", &n)
-	return n
+	if _, err := fmt.Sscanf(page, "%d", &n); err != nil || n <= 0 {
+		return 0, true
+	}
+	return n, true
 }
 
 func (g *gitHubClient) createIssue(ctx context.Context, title, body string, labels []string) (int, string, error) {
