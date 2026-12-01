@@ -1822,6 +1822,82 @@ func TestDeliverPullDoesNotLabelNonBudgetFailures(t *testing.T) {
 	})
 }
 
+func TestRunPRStepCapsBudgetToHalfOfCallerRemaining(t *testing.T) {
+	// Read steps in sequence can sum past the caller's deadline and leave the
+	// write that follows no context, so a step whose budget outruns what the
+	// caller has left gives up at half of it, while the caller lives on. The
+	// cap is the caller's deadline in disguise, so it reports that deadline
+	// rather than claiming a budget trip.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runPRStep(ctx, time.Hour, "wedged step", func(c context.Context) (int, error) {
+		<-c.Done()
+		return 0, c.Err()
+	})
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the caller's deadline error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "budget") {
+		t.Fatalf("a step capped by the caller must not claim a budget trip: %v", err)
+	}
+	if elapsed > 75*time.Millisecond {
+		t.Fatalf("step ran %v; it must cap at half the caller's remaining time", elapsed)
+	}
+	if elapsed < 25*time.Millisecond {
+		t.Fatalf("step gave up after %v; it may use half the caller's remaining time", elapsed)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the capped step must return while the caller's context is still live")
+	}
+}
+
+func TestDeliverPullLeavesWriteContextAfterSlowReads(t *testing.T) {
+	// Per-step budgets alone do not protect the write: two slow reads followed
+	// by a wedged seed can still sum past the caller's deadline. Each step
+	// takes at most half of what is left, so the open-PR write runs with the
+	// caller's context alive even when the seed scan behind it never answers.
+	var writes atomic.Int32
+	f := &fakeGH{t: t}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("state") != "open":
+			<-r.Context().Done() // the daily-cap seed never answers
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}
+		if r.Method != http.MethodGet {
+			writes.Add(1)
+		}
+		f.handle(w, r)
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	act, err := deliverPull(ctx, gh, prCfg(), triageReport())
+	if err != nil || act.Outcome != "created" {
+		t.Fatalf("the write must land while the caller's context lives on: outcome=%s err=%v", act.Outcome, err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the caller's deadline expired before the write finished")
+	}
+	if writes.Load() == 0 {
+		t.Fatal("expected the open-PR write to reach the fake API")
+	}
+}
+
 func TestDeliverPullReconcilesCapFromGitHub(t *testing.T) {
 	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
 	orig := timeNow

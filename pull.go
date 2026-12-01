@@ -82,15 +82,24 @@ var prPatchFetchBudget = 15 * time.Second
 // inside ctx, labelling the failure only when that step outlived its budget
 // while ctx lives on: a plain API failure or the caller's own deadline is a
 // different diagnosis, and mislabelling either sends an operator after the
-// wrong bound. Budgets are per-step ceilings, not a partition of ctx — what
-// matters is that no single wedged step can spend the caller's deadline and
-// leave the write that follows no context to run in.
+// wrong bound. Per-step budgets alone do not protect the write that follows:
+// several slow steps can still sum past the caller's deadline. So a step gets
+// at most half of what ctx has left, and after any step the caller's context
+// is at least half what it was — the last read always leaves the write a live
+// context. A clamped budget is the caller's deadline in disguise, so a step
+// that runs out under one reports the caller's error, not the label.
 func runPRStep[T any](ctx context.Context, budget time.Duration, step string, fn func(context.Context) (T, error)) (T, error) {
+	clamped := false
+	if dl, ok := ctx.Deadline(); ok {
+		if room := time.Until(dl); budget*2 > room {
+			budget, clamped = room/2, true
+		}
+	}
 	stepCtx, cancel := context.WithTimeout(ctx, budget)
 	v, err := fn(stepCtx)
 	stepErr := stepCtx.Err()
 	cancel()
-	if err != nil && ctx.Err() == nil && stepErr != nil {
+	if err != nil && !clamped && ctx.Err() == nil && stepErr != nil {
 		return v, fmt.Errorf("%s outlived its %s budget: %w", step, budget, err)
 	}
 	return v, err
