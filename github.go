@@ -91,6 +91,10 @@ type ghLabel struct {
 	Name string `json:"name"`
 }
 
+type ghComment struct {
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // issueAction tells main.go what happened: "created", "commented" or "none"
 // (no env, not actionable, or no change worth posting). The URL is set when an
 // issue now exists so chat can link to it.
@@ -134,8 +138,21 @@ func deliverGitHub(ctx context.Context, gh *gitHubClient, cfg *Config, r Report)
 
 	// Already open. Comment only when the state changed or enough time has
 	// passed since the last comment; otherwise we are exactly the flapping
-	// alert the issue warned about.
-	if shouldComment(existing, r, cfg.IssueCommentInterval) {
+	// alert the issue warned about. The interval gate measures against the
+	// last real comment, not the issue's updated_at, which any label edit or
+	// title fix moves (issue #382). A failed lookup degrades to updated_at —
+	// the pre-#382 floor — so a flaky read suppresses like it used to rather
+	// than commenting on every touch. The lookup feeds only the interval
+	// gate, so it is skipped when the severity gate already forces a comment.
+	lastComment := time.Time{}
+	if existing.Comments > 0 && !severityMoved(existing, r) {
+		var err error
+		lastComment, err = gh.lastCommentAt(ctx, existing.Number)
+		if err != nil {
+			logf("github: could not read last comment on #%d: %v; interval gate falls back to updated_at", existing.Number, err)
+		}
+	}
+	if shouldComment(existing, lastComment, r, cfg.IssueCommentInterval) {
 		body := renderCommentBody(r)
 		if err := gh.comment(ctx, existing.Number, body); err != nil {
 			return issueAction{}, err
@@ -163,16 +180,17 @@ func deliverGitHub(ctx context.Context, gh *gitHubClient, cfg *Config, r Report)
 // permanently true: deliverGitHub re-stamps the issue's severity label after
 // a successful comment, so a repeat at the same severity falls through to
 // the interval gate (issue #171).
-func shouldComment(existing *ghIssue, r Report, interval time.Duration) bool {
+//
+// lastComment is the timestamp of the issue's newest comment, which only moves
+// when a comment was actually posted. A zero lastComment means the lookup was
+// unavailable and the gate falls back to updated_at, the old (over-eager to
+// suppress) behaviour (issue #382).
+func shouldComment(existing *ghIssue, lastComment time.Time, r Report, interval time.Duration) bool {
 	if interval <= 0 {
 		interval = 12 * time.Hour
 	}
-	// Severity change always warrants a note. Only judge a change when the
-	// issue actually carries labels: labelsFor stamps one severity label on
-	// creation, so a missing current-severity label means the severity moved.
-	// hasLabel is the same scan deliverGitHub runs before the label sync, so
-	// both sites judge the label set identically.
-	if want := severityLabel(r.Group.Severity()); want != "" && len(existing.Labels) > 0 && !hasLabel(existing.Labels, want) {
+	// Severity change always warrants a note.
+	if severityMoved(existing, r) {
 		return true
 	}
 	// If we've never commented on this issue yet, the first re-fire is
@@ -181,7 +199,23 @@ func shouldComment(existing *ghIssue, r Report, interval time.Duration) bool {
 	if existing.Comments == 0 {
 		return true
 	}
-	return time.Since(existing.UpdatedAt) >= interval
+	at := existing.UpdatedAt
+	if !lastComment.IsZero() {
+		at = lastComment
+	}
+	return time.Since(at) >= interval
+}
+
+// severityMoved reports whether the stored severity label no longer matches
+// the current firing, the one change that forces a comment regardless of the
+// interval. Only judge a change when the issue actually carries labels:
+// labelsFor stamps one severity label on creation, so a missing
+// current-severity label means the severity moved. hasLabel is the same scan
+// deliverGitHub runs before the label sync, so both sites judge the label set
+// identically.
+func severityMoved(existing *ghIssue, r Report) bool {
+	want := severityLabel(r.Group.Severity())
+	return want != "" && len(existing.Labels) > 0 && !hasLabel(existing.Labels, want)
 }
 
 func issueTitle(r Report) string {
@@ -574,6 +608,55 @@ func (g *gitHubClient) comment(ctx context.Context, number int, body string) err
 		return githubStatusError("github comment", resp)
 	}
 	return nil
+}
+
+// lastCommentAt returns the created_at of the newest comment on an issue, the
+// flap-control clock for the interval gate (issue #382). GitHub documents this
+// endpoint's rows as ordered by ascending ID, the per-issue list accepts no
+// sort parameter (only the repository-wide list does), and setHeaders pins the
+// API version, so the newest comment is the last row of the last page. The
+// page count is knowable only from page 1's Link header, so the rel="last"
+// jump is the cheapest bounded read: at most two GETs. A zero time with nil
+// error means the issue carries no readable comment timestamp (an empty or
+// unexpected list); the caller treats it as unavailable.
+func (g *gitHubClient) lastCommentAt(ctx context.Context, number int) (time.Time, error) {
+	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments?per_page=100", g.apiURL, g.repo, number)
+	comments, last, err := g.fetchCommentPage(ctx, u)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if last != "" {
+		comments, _, err = g.fetchCommentPage(ctx, last)
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+	if len(comments) == 0 {
+		return time.Time{}, nil
+	}
+	return comments[len(comments)-1].CreatedAt, nil
+}
+
+// fetchCommentPage fetches one page of an issue's comments and returns the
+// rows plus the Link rel="last" URL ("" when there is none).
+func (g *gitHubClient) fetchCommentPage(ctx context.Context, rawURL string) ([]ghComment, string, error) {
+	resp, err := g.doRequest(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, "", githubStatusError("github comments", resp)
+	}
+	body, err := readCappedBody(resp.Body, ghListBodyCap)
+	if err != nil {
+		return nil, "", fmt.Errorf("github comments: %w", err)
+	}
+	var comments []ghComment
+	if err := json.Unmarshal(body, &comments); err != nil {
+		return nil, "", err
+	}
+	return comments, parseLinkRel(resp.Header.Get("Link"), "last"), nil
 }
 
 // setSeverityLabel replaces the issue's severity label with want, leaving all
@@ -1117,9 +1200,16 @@ func (g *gitHubClient) fetchCommitPage(ctx context.Context, url string) ([]strin
 // rel="next" part. The URL is the part wrapped in <...>; we take the whole
 // thing so its per_page/page query params are preserved verbatim.
 func parseLinkNext(link string) string {
+	return parseLinkRel(link, "next")
+}
+
+// parseLinkRel extracts the URL labelled with the given Link rel value
+// ("next", "last", ...) or "" when the header carries no such part.
+func parseLinkRel(link, rel string) string {
+	want := `rel="` + rel + `"`
 	for _, part := range strings.Split(link, ",") {
 		part = strings.TrimSpace(part)
-		if !strings.Contains(part, `rel="next"`) {
+		if !strings.Contains(part, want) {
 			continue
 		}
 		i := strings.IndexByte(part, '<')
