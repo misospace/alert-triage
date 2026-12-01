@@ -68,6 +68,34 @@ const defaultPRDailyCap = 5
 // degrades to the process-local count. Var only so tests can shrink it.
 var prSeedScanBudget = 15 * time.Second
 
+// prOpenScanBudget bounds findOpenPR's share of the caller's PR-write context:
+// the recurrence scan pages up to 20 responses before the writes it gates, so
+// it gets the same bound the seed scan has. Var only so tests can shrink it.
+var prOpenScanBudget = 15 * time.Second
+
+// prPatchFetchBudget bounds preparePatch's share of the caller's PR-write
+// context: its metadata and Contents reads run before the daily-cap seed and
+// the write. Var only so tests can shrink it.
+var prPatchFetchBudget = 15 * time.Second
+
+// runPRStep runs one read step of the PR-write arm on a budget of its own
+// inside ctx, labelling the failure only when that step outlived its budget
+// while ctx lives on: a plain API failure or the caller's own deadline is a
+// different diagnosis, and mislabelling either sends an operator after the
+// wrong bound. Budgets are per-step ceilings, not a partition of ctx — what
+// matters is that no single wedged step can spend the caller's deadline and
+// leave the write that follows no context to run in.
+func runPRStep[T any](ctx context.Context, budget time.Duration, step string, fn func(context.Context) (T, error)) (T, error) {
+	stepCtx, cancel := context.WithTimeout(ctx, budget)
+	v, err := fn(stepCtx)
+	stepErr := stepCtx.Err()
+	cancel()
+	if err != nil && ctx.Err() == nil && stepErr != nil {
+		return v, fmt.Errorf("%s outlived its %s budget: %w", step, budget, err)
+	}
+	return v, err
+}
+
 // PRConfig is the opt-in plus gates for the PR write arm. It is nil unless
 // every hard prerequisite is configured so the rest of the program can treat
 // "off" as "no behaviour change". day/opened model the cap window and are
@@ -226,17 +254,9 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 			c.mu.Unlock()
 		}()
 
-		// The scan carries a budget of its own inside ctx (see
-		// prSeedScanBudget): capture its error before cancel so a plain API
-		// failure — whose ctx is still alive — is reported as-is, and only a
-		// scan outliving its budget is named as such for the operator log.
-		scanCtx, cancel := context.WithTimeout(ctx, prSeedScanBudget)
-		n, err := gh.countMarkerPRsCreatedSince(scanCtx, utcDayStart(now))
-		scanErr := scanCtx.Err()
-		cancel()
-		if err != nil && ctx.Err() == nil && scanErr != nil {
-			err = fmt.Errorf("seed scan outlived its %s budget: %w", prSeedScanBudget, err)
-		}
+		n, err := runPRStep(ctx, prSeedScanBudget, "seed scan", func(c context.Context) (int, error) {
+			return gh.countMarkerPRsCreatedSince(c, utcDayStart(now))
+		})
 
 		c.mu.Lock()
 		if err == nil {
@@ -336,7 +356,9 @@ func deliverPull(ctx context.Context, gh *gitHubClient, prcfg *PRConfig, r Repor
 
 	// Recurrence wins: an existing open PR carrying the marker is updated, and
 	// updating never consumes the daily budget for new PRs.
-	existing, err := gh.findOpenPR(ctx, sig)
+	existing, err := runPRStep(ctx, prOpenScanBudget, "open PR scan", func(c context.Context) (*ghPR, error) {
+		return gh.findOpenPR(c, sig)
+	})
 	if err != nil {
 		return PRAction{}, err
 	}
@@ -350,7 +372,9 @@ func deliverPull(ctx context.Context, gh *gitHubClient, prcfg *PRConfig, r Repor
 
 	// Prepare the commit against the authoritative default-branch content:
 	// fetch, run the validated Propose diff, and apply it to the full file.
-	patch, err := preparePatch(ctx, gh, relPath, r)
+	patch, err := runPRStep(ctx, prPatchFetchBudget, "patch fetch", func(c context.Context) (*filePatch, error) {
+		return preparePatch(c, gh, relPath, r)
+	})
 	if err != nil {
 		if err == errNoPatch || err == errPatchStale {
 			logf("github-pr: %v for %s", err, relPath)
@@ -520,7 +544,8 @@ type filePatch struct {
 // non-memory-pressure alert is refused before any file content is touched.
 // errNoPatch means Propose declined (change class not validated);
 // errPatchStale means the diff would not apply to the current content
-// (e.g. the file drifted). Neither is an API failure.
+// (e.g. the file drifted). Neither is an API failure. The caller bounds this
+// step on prPatchFetchBudget inside the shared PR-write context.
 func preparePatch(ctx context.Context, gh *gitHubClient, relPath string, r Report) (*filePatch, error) {
 	defaultBranch, defaultHeadSHA, err := gh.defaultBranch(ctx)
 	if err != nil {
@@ -581,7 +606,8 @@ type ghPR struct {
 // findOpenPR lists open PRs and returns the one whose body carries the
 // signature marker, paginating via the Link header. A recurrence must still be
 // found past page 1: stopping at the first page is what would let a re-fire
-// open a duplicate once the repo outgrows 100 open PRs.
+// open a duplicate once the repo outgrows 100 open PRs. The caller bounds
+// this scan on prOpenScanBudget inside the shared PR-write context.
 func (g *gitHubClient) findOpenPR(ctx context.Context, sig string) (*ghPR, error) {
 	marker := fmt.Sprintf(prMarker, sig)
 	page := 1
