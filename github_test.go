@@ -225,20 +225,29 @@ func TestSetHeaders(t *testing.T) {
 }
 
 func TestParseNextPage(t *testing.T) {
-	if got := parseNextPage(""); got != 0 {
-		t.Fatalf("empty header should give 0, got %d", got)
+	cases := []struct {
+		name      string
+		link      string
+		wantPage  int
+		wantHasOK bool
+	}{
+		{"empty header", "", 0, false},
+		{"no rel=next", `<https://api.example.invalid/repos/owner/repo/issues?page=2>; rel="last"`, 0, false},
+		{"malformed", `garbage data without brackets`, 0, false},
+		{"usable page", `<https://api.example.invalid/p?page=3>; rel="next"`, 3, true},
+		{"first match wins", `<https://api.example.invalid/p?page=2>; rel="prev", <https://api.example.invalid/p?page=4>; rel="next"`, 4, true},
+		{"query stripped", `<https://api.example.invalid/pulls>; rel="next"`, 0, true},
+		{"page not a number", `<https://api.example.invalid/p?page=abc>; rel="next"`, 0, true},
+		{"page zero", `<https://api.example.invalid/p?page=0>; rel="next"`, 0, true},
+		{"unparseable url", `<https://api.example.invalid/p?page=%zz>; rel="next"`, 0, true},
 	}
-	if got := parseNextPage(`<https://api.example.invalid/repos/owner/repo/issues?page=2>; rel="last"`); got != 0 {
-		t.Fatalf("no rel=next should give 0, got %d", got)
-	}
-	if got := parseNextPage(`garbage data without brackets`); got != 0 {
-		t.Fatalf("malformed should give 0, got %d", got)
-	}
-	if got := parseNextPage(`<https://api.example.invalid/p?page=3>; rel="next"`); got != 3 {
-		t.Fatalf("with rel=next should give 3, got %d", got)
-	}
-	if got := parseNextPage(`<https://api.example.invalid/p?page=2>; rel="prev", <https://api.example.invalid/p?page=4>; rel="next"`); got != 4 {
-		t.Fatalf("first match wins, got %d", got)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			page, hasOK := parseNextPage(c.link)
+			if page != c.wantPage || hasOK != c.wantHasOK {
+				t.Fatalf("parseNextPage(%q) = (%d, %t), want (%d, %t)", c.link, page, hasOK, c.wantPage, c.wantHasOK)
+			}
+		})
 	}
 }
 
@@ -841,6 +850,62 @@ func TestFindOpenIssueStub(t *testing.T) {
 	_, err := g.findOpenIssue(context.Background(), "sig-x")
 	if err != nil {
 		t.Fatalf("findOpenIssue: %v", err)
+	}
+}
+
+func TestFindOpenIssueStopsOnNonAdvancingPagination(t *testing.T) {
+	// A pinned, backwards, or query-stripped rel="next" would spin the scan
+	// until the caller's context expires: the 20-page bound only catches
+	// increasing page numbers. The scan must stop on the first such header
+	// and fail closed to "no existing issue", not loop.
+	tests := []struct {
+		name    string
+		next    func(page int) string
+		wantReq int32
+	}{
+		{
+			name:    "pinned at page 1",
+			next:    func(int) string { return `<https://api.example.invalid/issues?page=1>; rel="next"` },
+			wantReq: 1,
+		},
+		{
+			name: "page 2 advertises page 1",
+			next: func(page int) string {
+				if page == 1 {
+					return `<https://api.example.invalid/issues?page=2>; rel="next"`
+				}
+				return `<https://api.example.invalid/issues?page=1>; rel="next"`
+			},
+			wantReq: 2,
+		},
+		{
+			name:    "query stripped",
+			next:    func(int) string { return `<https://api.example.invalid/issues>; rel="next"` },
+			wantReq: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := gets.Add(1)
+				w.Header().Set("Link", tt.next(int(n)))
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 1, "title": "row", "body": "no marker"}})
+			}))
+			defer srv.Close()
+			g := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+			// Bounded so a regression that spins fails the test instead of
+			// hanging it until the package timeout.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got, err := g.findOpenIssue(ctx, "sig-x")
+			if err != nil || got != nil {
+				t.Fatalf("want (nil, nil) from a stopped scan, got (%v, %v)", got, err)
+			}
+			if gets.Load() != tt.wantReq {
+				t.Fatalf("expected %d requests, got %d", tt.wantReq, gets.Load())
+			}
+		})
 	}
 }
 
@@ -2145,7 +2210,7 @@ func TestListIssuesCapsOverSizeResponse(t *testing.T) {
 	defer srv.Close()
 
 	g := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
-	_, _, err := g.listIssues(context.Background(), 1, 50, "open")
+	_, _, _, err := g.listIssues(context.Background(), 1, 50, "open")
 	if err == nil {
 		t.Fatal("expected error for over-cap response, got nil")
 	}
