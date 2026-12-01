@@ -44,11 +44,12 @@ func TestNewGitHubUnset(t *testing.T) {
 func TestShouldCommentInterval(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
-		name   string
-		iss    *ghIssue
-		labels []ghLabel
-		sev    string
-		want   bool
+		name        string
+		iss         *ghIssue
+		lastComment time.Time
+		labels      []ghLabel
+		sev         string
+		want        bool
 	}{
 		{
 			name: "fresh open no recent comment",
@@ -56,14 +57,16 @@ func TestShouldCommentInterval(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "comment 1 minute ago is suppressed",
-			iss:  &ghIssue{CreatedAt: now.Add(-1 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute), Comments: 1},
-			want: false,
+			name:        "comment 1 minute ago is suppressed",
+			iss:         &ghIssue{CreatedAt: now.Add(-1 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute), Comments: 1},
+			lastComment: now.Add(-1 * time.Minute),
+			want:        false,
 		},
 		{
-			name: "comment 13h ago passes",
-			iss:  &ghIssue{CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-13 * time.Hour), Comments: 2},
-			want: true,
+			name:        "comment 13h ago passes",
+			iss:         &ghIssue{CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-13 * time.Hour), Comments: 2},
+			lastComment: now.Add(-13 * time.Hour),
+			want:        true,
 		},
 		{
 			name:   "unchanged severity within interval is suppressed",
@@ -93,12 +96,36 @@ func TestShouldCommentInterval(t *testing.T) {
 			sev:    "critical",
 			want:   true,
 		},
+		{
+			// Issue #382: updated_at moves on any touch (a label edit, a
+			// title fix), so a recent touch must not suppress a re-fire
+			// whose last comment is already past the interval.
+			name:        "label touch does not reset the interval gate",
+			iss:         &ghIssue{CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute), Comments: 2},
+			lastComment: now.Add(-13 * time.Hour),
+			labels:      []ghLabel{{Name: "alert-triage"}, {Name: "warning"}},
+			sev:         "warning",
+			want:        true,
+		},
+		{
+			name:        "recent comment suppresses despite stale updated_at",
+			iss:         &ghIssue{CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-24 * time.Hour), Comments: 2},
+			lastComment: now.Add(-1 * time.Minute),
+			labels:      []ghLabel{{Name: "alert-triage"}, {Name: "warning"}},
+			sev:         "warning",
+			want:        false,
+		},
+		{
+			name: "failed lookup falls back to updated_at",
+			iss:  &ghIssue{CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-1 * time.Minute), Comments: 2},
+			want: false,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			c.iss.Labels = c.labels
 			r := Report{Group: Group{Key: "KubeJobFailed", Alerts: sampleAlerts(c.sev)}}
-			if got := shouldComment(c.iss, r, 12*time.Hour); got != c.want {
+			if got := shouldComment(c.iss, c.lastComment, r, 12*time.Hour); got != c.want {
 				t.Fatalf("want %v got %v", c.want, got)
 			}
 		})
@@ -515,7 +542,7 @@ func TestDeliverGitHubSuppressedByInterval(t *testing.T) {
 	now := time.Now()
 	r := Report{Group: Group{Key: "KubeJobFailed", Alerts: sampleAlerts("warning")}, Triage: Triage{FixLocation: "git"}}
 	open := &ghIssue{Number: 7, UpdatedAt: now, Comments: 1, Labels: []ghLabel{{Name: "warning"}}}
-	if got := shouldComment(open, r, cfg.IssueCommentInterval); got {
+	if got := shouldComment(open, now, r, cfg.IssueCommentInterval); got {
 		t.Fatalf("interval gate should suppress a 1m-old comment")
 	}
 }
@@ -656,31 +683,35 @@ func TestSetSeverityLabel(t *testing.T) {
 // mutex guards shared state because httptest handlers run on other
 // goroutines and the test reads the state between calls.
 type statefulGitHub struct {
-	server   *httptest.Server
-	mu       sync.Mutex
-	marker   string   // signature marker the served issue body carries
-	labels   []string // current labels on issue 7, mutated by PUT
-	comments int      // comments served/recorded for issue 7
-	putCalls int      // PUT /labels calls seen
+	server      *httptest.Server
+	mu          sync.Mutex
+	marker      string    // signature marker the served issue body carries
+	labels      []string  // current labels on issue 7, mutated by PUT
+	comments    int       // comments served/recorded for issue 7
+	putCalls    int       // PUT /labels calls seen
+	updatedAt   time.Time // updated_at served on the issue row
+	lastComment time.Time // created_at of the newest comment served
+	commentGets int       // GET /comments calls seen (the #382 interval lookup)
 }
 
 func newStatefulGitHub(t *testing.T) *statefulGitHub {
 	t.Helper()
-	s := &statefulGitHub{comments: 1} // >=1 so the "never commented" branch stays out of the way
+	s := &statefulGitHub{
+		comments:    1, // >=1 so the "never commented" branch stays out of the way
+		updatedAt:   time.Now(),
+		lastComment: time.Now(),
+	}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/issues":
 			s.mu.Lock()
 			marker, labels := s.marker, append([]string(nil), s.labels...)
-			comments := s.comments
+			comments, updatedAt := s.comments, s.updatedAt
 			s.mu.Unlock()
 			labs := make([]map[string]string, 0, len(labels))
 			for _, l := range labels {
 				labs = append(labs, map[string]string{"name": l})
 			}
-			// updated_at is now on every response so the interval gate never
-			// independently fires; the severity gate is what the test
-			// exercises.
 			issue := map[string]any{
 				"number":     7,
 				"title":      "re-fire",
@@ -689,15 +720,24 @@ func newStatefulGitHub(t *testing.T) *statefulGitHub {
 				"body":       marker + "\n\nbody",
 				"labels":     labs,
 				"created_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
-				"updated_at": time.Now().UTC().Format(time.RFC3339),
+				"updated_at": updatedAt.UTC().Format(time.RFC3339),
 				"comments":   comments,
 			}
 			buf, _ := json.Marshal([]map[string]any{issue})
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(buf)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/issues/7/comments":
+			s.mu.Lock()
+			s.commentGets++
+			last := s.lastComment.UTC().Format(time.RFC3339)
+			s.mu.Unlock()
+			buf, _ := json.Marshal([]map[string]any{{"id": 9, "created_at": last}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(buf)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/owner/repo/issues/7/comments":
 			s.mu.Lock()
 			s.comments++
+			s.lastComment = time.Now()
 			s.mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":1}`))
@@ -763,7 +803,7 @@ func TestDeliverGitHubSeverityLabelSync(t *testing.T) {
 	}
 
 	// 1. The stored severity already matches: the severity gate is quiet and
-	// the fresh updated_at suppresses the interval gate -> no comment, no PUT.
+	// the recent last comment suppresses the interval gate -> no comment, no PUT.
 	setLabels([]string{"alert-triage", "warning"})
 	r1 := mk("warning")
 	setMarker(r1)
@@ -831,6 +871,184 @@ func TestDeliverGitHubSeverityLabelSync(t *testing.T) {
 	if comments != 2 {
 		t.Fatalf("step 3: expected no new comment, got %d total", comments)
 	}
+}
+
+// TestDeliverGitHubLabelTouchDoesNotSuppressReFire is the issue #382
+// acceptance: a label edit touched the issue a minute ago (fresh updated_at),
+// the last comment is past the flap interval, and the severity is unchanged.
+// The old gate read updated_at and would stay suppressed by any touch, on
+// every re-fire forever.
+func TestDeliverGitHubLabelTouchDoesNotSuppressReFire(t *testing.T) {
+	stub := newStatefulGitHub(t)
+	cfg := &Config{
+		GitHubRepo:           "owner/repo",
+		GitHubToken:          "tok",
+		IssueCommentInterval: 12 * time.Hour,
+	}
+	g := newGitHub(cfg)
+	g.apiURL = stub.server.URL
+
+	r := Report{
+		Group:  Group{Key: "KubeJobFailed", Alerts: sampleAlerts("warning")},
+		Triage: Triage{FixLocation: "git"},
+	}
+	stub.mu.Lock()
+	stub.marker = fmt.Sprintf(signatureMarker, r.Group.Signature())
+	stub.labels = []string{"alert-triage", "warning"}
+	stub.updatedAt = time.Now()
+	stub.lastComment = time.Now().Add(-13 * time.Hour)
+	stub.mu.Unlock()
+
+	action, err := deliverGitHub(context.Background(), g, cfg, r)
+	if err != nil {
+		t.Fatalf("deliverGitHub: %v", err)
+	}
+	if action.Outcome != "commented" {
+		t.Fatalf("outcome = %q, want commented (a label touch must not suppress a due re-fire)", action.Outcome)
+	}
+	stub.mu.Lock()
+	gets, comments := stub.commentGets, stub.comments
+	stub.mu.Unlock()
+	if gets == 0 {
+		t.Fatal("the interval gate never consulted the comments list")
+	}
+	if comments != 2 {
+		t.Fatalf("comments = %d, want 2 (one new re-fire comment)", comments)
+	}
+}
+
+// TestDeliverGitHubLastCommentLookupFailureFallsBack pins the degradation: a
+// comments read that errors must not block the delivery path into an error
+// return nor open the gate; the gate falls back to updated_at, the pre-#382
+// floor, so a flaky read suppresses like it used to rather than commenting on
+// every touch.
+func TestDeliverGitHubLastCommentLookupFailureFallsBack(t *testing.T) {
+	stub := newStatefulGitHub(t)
+	cfg := &Config{
+		GitHubRepo:           "owner/repo",
+		GitHubToken:          "tok",
+		IssueCommentInterval: 12 * time.Hour,
+	}
+	g := newGitHub(cfg)
+	g.apiURL = stub.server.URL
+
+	r := Report{
+		Group:  Group{Key: "KubeJobFailed", Alerts: sampleAlerts("warning")},
+		Triage: Triage{FixLocation: "git"},
+	}
+	stub.mu.Lock()
+	stub.marker = fmt.Sprintf(signatureMarker, r.Group.Signature())
+	stub.labels = []string{"alert-triage", "warning"}
+	// Fresh updated_at: only the updated_at fallback can suppress this re-fire.
+	// A successful comments read (13h-old comment) or an "unknown means post"
+	// shortcut would both comment, so the outcome pins the fallback.
+	stub.updatedAt = time.Now()
+	stub.lastComment = time.Now().Add(-13 * time.Hour)
+	stub.mu.Unlock()
+
+	failOnce := true
+	base := stub.server.Config.Handler
+	stub.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if failOnce && req.Method == http.MethodGet && req.URL.Path == "/repos/owner/repo/issues/7/comments" {
+			failOnce = false
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"message":"bad gateway"}`))
+			return
+		}
+		base.ServeHTTP(w, req)
+	})
+
+	action, err := deliverGitHub(context.Background(), g, cfg, r)
+	if err != nil {
+		t.Fatalf("deliverGitHub must survive a failed comments read: %v", err)
+	}
+	if action.Outcome != "none" {
+		t.Fatalf("outcome = %q, want none via updated_at fallback", action.Outcome)
+	}
+}
+
+func TestLastCommentAt(t *testing.T) {
+	newest := time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339)
+	older := time.Now().Add(-9 * time.Hour).UTC().Format(time.RFC3339)
+
+	t.Run("single page returns the last row", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/repos/owner/repo/issues/7/comments" {
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":1,"created_at":"` + older + `"},{"id":2,"created_at":"` + newest + `"}]`))
+		}))
+		defer srv.Close()
+		g := &gitHubClient{token: "t", repo: "owner/repo", hc: http.DefaultClient, apiURL: srv.URL}
+		got, err := g.lastCommentAt(context.Background(), 7)
+		if err != nil {
+			t.Fatalf("lastCommentAt: %v", err)
+		}
+		if got.UTC().Format(time.RFC3339) != newest {
+			t.Fatalf("got %v, want %v", got, newest)
+		}
+	})
+
+	t.Run("jumps to the last page via rel=last", func(t *testing.T) {
+		var mu sync.Mutex
+		var pages []string
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			pages = append(pages, r.URL.Query().Get("page"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "3" {
+				_, _ = w.Write([]byte(`[{"id":3,"created_at":"` + newest + `"}]`))
+				return
+			}
+			w.Header().Set("Link", fmt.Sprintf(`<%s%s?page=3>; rel="last"`, srv.URL, r.URL.Path))
+			_, _ = w.Write([]byte(`[{"id":1,"created_at":"` + older + `"}]`))
+		}))
+		defer srv.Close()
+		g := &gitHubClient{token: "t", repo: "owner/repo", hc: http.DefaultClient, apiURL: srv.URL}
+		got, err := g.lastCommentAt(context.Background(), 7)
+		if err != nil {
+			t.Fatalf("lastCommentAt: %v", err)
+		}
+		if got.UTC().Format(time.RFC3339) != newest {
+			t.Fatalf("got %v, want %v", got, newest)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(pages) != 2 || pages[1] != "3" {
+			t.Fatalf("pages requested = %v, want first page then page 3", pages)
+		}
+	})
+
+	t.Run("empty list is zero time without error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+		g := &gitHubClient{token: "t", repo: "owner/repo", hc: http.DefaultClient, apiURL: srv.URL}
+		got, err := g.lastCommentAt(context.Background(), 7)
+		if err != nil {
+			t.Fatalf("lastCommentAt: %v", err)
+		}
+		if !got.IsZero() {
+			t.Fatalf("got %v, want zero time", got)
+		}
+	})
+
+	t.Run("API failure returns an error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"boom"}`))
+		}))
+		defer srv.Close()
+		g := &gitHubClient{token: "t", repo: "owner/repo", hc: http.DefaultClient, apiURL: srv.URL}
+		if _, err := g.lastCommentAt(context.Background(), 7); err == nil {
+			t.Fatal("want error on 500")
+		}
+	})
 }
 
 func TestFindOpenIssueStub(t *testing.T) {
