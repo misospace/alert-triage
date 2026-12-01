@@ -815,7 +815,7 @@ func TestDeliverGitHubSeverityLabelSync(t *testing.T) {
 		t.Fatalf("step 1 outcome = %q, want none", action.Outcome)
 	}
 	stub.mu.Lock()
-	putCalls, comments := stub.putCalls, stub.comments
+	putCalls, comments, gets := stub.putCalls, stub.comments, stub.commentGets
 	stub.mu.Unlock()
 	if putCalls != 0 {
 		t.Fatalf("step 1: expected no PUT /labels, got %d", putCalls)
@@ -838,13 +838,16 @@ func TestDeliverGitHubSeverityLabelSync(t *testing.T) {
 		t.Fatalf("step 2 outcome = %q, want commented", action.Outcome)
 	}
 	stub.mu.Lock()
-	putCalls, labelsNow, comments := stub.putCalls, stub.labels, stub.comments
+	putCalls, labelsNow, comments, getsNow := stub.putCalls, stub.labels, stub.comments, stub.commentGets
 	stub.mu.Unlock()
 	if putCalls != 1 {
 		t.Fatalf("step 2: expected one PUT /labels, got %d", putCalls)
 	}
 	if comments != 2 {
 		t.Fatalf("step 2: expected one new comment, got %d total", comments)
+	}
+	if getsNow != gets {
+		t.Fatalf("step 2: severity gate forced the comment but an interval lookup was still issued (%d -> %d)", gets, getsNow)
 	}
 	if len(labelsNow) != 2 || labelsNow[0] != "alert-triage" || labelsNow[1] != "critical" {
 		t.Fatalf("step 2: labels after sync = %v, want [alert-triage critical]", labelsNow)
@@ -914,6 +917,49 @@ func TestDeliverGitHubLabelTouchDoesNotSuppressReFire(t *testing.T) {
 	}
 	if comments != 2 {
 		t.Fatalf("comments = %d, want 2 (one new re-fire comment)", comments)
+	}
+}
+
+// TestDeliverGitHubSeverityChangeSkipsCommentLookup pins the #399 review
+// fix: when the severity gate already forces the comment, the interval
+// lookup must not be issued at all.
+func TestDeliverGitHubSeverityChangeSkipsCommentLookup(t *testing.T) {
+	stub := newStatefulGitHub(t)
+	cfg := &Config{
+		GitHubRepo:           "owner/repo",
+		GitHubToken:          "tok",
+		IssueCommentInterval: 12 * time.Hour,
+	}
+	g := newGitHub(cfg)
+	g.apiURL = stub.server.URL
+
+	r := Report{
+		Group:  Group{Key: "KubeJobFailed", Alerts: sampleAlerts("critical")},
+		Triage: Triage{FixLocation: "git"},
+	}
+	stub.mu.Lock()
+	stub.marker = fmt.Sprintf(signatureMarker, r.Group.Signature())
+	stub.labels = []string{"alert-triage", "warning"}
+	stub.mu.Unlock()
+
+	action, err := deliverGitHub(context.Background(), g, cfg, r)
+	if err != nil {
+		t.Fatalf("deliverGitHub: %v", err)
+	}
+	if action.Outcome != "commented" {
+		t.Fatalf("outcome = %q, want commented (severity gate)", action.Outcome)
+	}
+	stub.mu.Lock()
+	gets, comments, putCalls := stub.commentGets, stub.comments, stub.putCalls
+	stub.mu.Unlock()
+	if gets != 0 {
+		t.Fatalf("comment lookups = %d, want 0 when the severity gate forces the comment", gets)
+	}
+	if comments != 2 {
+		t.Fatalf("comments = %d, want 2 (one escalation comment)", comments)
+	}
+	if putCalls != 1 {
+		t.Fatalf("put calls = %d, want 1 (severity label synced)", putCalls)
 	}
 }
 

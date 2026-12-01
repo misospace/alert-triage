@@ -142,9 +142,10 @@ func deliverGitHub(ctx context.Context, gh *gitHubClient, cfg *Config, r Report)
 	// last real comment, not the issue's updated_at, which any label edit or
 	// title fix moves (issue #382). A failed lookup degrades to updated_at —
 	// the pre-#382 floor — so a flaky read suppresses like it used to rather
-	// than commenting on every touch.
+	// than commenting on every touch. The lookup feeds only the interval
+	// gate, so it is skipped when the severity gate already forces a comment.
 	lastComment := time.Time{}
-	if existing.Comments > 0 {
+	if existing.Comments > 0 && !severityMoved(existing, r) {
 		var err error
 		lastComment, err = gh.lastCommentAt(ctx, existing.Number)
 		if err != nil {
@@ -188,12 +189,8 @@ func shouldComment(existing *ghIssue, lastComment time.Time, r Report, interval 
 	if interval <= 0 {
 		interval = 12 * time.Hour
 	}
-	// Severity change always warrants a note. Only judge a change when the
-	// issue actually carries labels: labelsFor stamps one severity label on
-	// creation, so a missing current-severity label means the severity moved.
-	// hasLabel is the same scan deliverGitHub runs before the label sync, so
-	// both sites judge the label set identically.
-	if want := severityLabel(r.Group.Severity()); want != "" && len(existing.Labels) > 0 && !hasLabel(existing.Labels, want) {
+	// Severity change always warrants a note.
+	if severityMoved(existing, r) {
 		return true
 	}
 	// If we've never commented on this issue yet, the first re-fire is
@@ -207,6 +204,18 @@ func shouldComment(existing *ghIssue, lastComment time.Time, r Report, interval 
 		at = lastComment
 	}
 	return time.Since(at) >= interval
+}
+
+// severityMoved reports whether the stored severity label no longer matches
+// the current firing, the one change that forces a comment regardless of the
+// interval. Only judge a change when the issue actually carries labels:
+// labelsFor stamps one severity label on creation, so a missing
+// current-severity label means the severity moved. hasLabel is the same scan
+// deliverGitHub runs before the label sync, so both sites judge the label set
+// identically.
+func severityMoved(existing *ghIssue, r Report) bool {
+	want := severityLabel(r.Group.Severity())
+	return want != "" && len(existing.Labels) > 0 && !hasLabel(existing.Labels, want)
 }
 
 func issueTitle(r Report) string {
