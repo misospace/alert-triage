@@ -587,11 +587,14 @@ func (g *gitHubClient) comment(ctx context.Context, number int, body string) err
 }
 
 // lastCommentAt returns the created_at of the newest comment on an issue, the
-// flap-control clock for the interval gate (issue #382). The comments list
-// endpoint sorts ascending, so the newest comment is the last row of the last
-// page; the Link rel="last" URL jumps there in at most two GETs. A zero time
-// with nil error means the issue carries no readable comment timestamp (an
-// empty or unexpected list); the caller treats it as unavailable.
+// flap-control clock for the interval gate (issue #382). GitHub documents this
+// endpoint's rows as ordered by ascending ID, the per-issue list accepts no
+// sort parameter (only the repository-wide list does), and setHeaders pins the
+// API version, so the newest comment is the last row of the last page. The
+// page count is knowable only from page 1's Link header, so the rel="last"
+// jump is the cheapest bounded read: at most two GETs. A zero time with nil
+// error means the issue carries no readable comment timestamp (an empty or
+// unexpected list); the caller treats it as unavailable.
 func (g *gitHubClient) lastCommentAt(ctx context.Context, number int) (time.Time, error) {
 	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments?per_page=100", g.apiURL, g.repo, number)
 	comments, last, err := g.fetchCommentPage(ctx, u)
