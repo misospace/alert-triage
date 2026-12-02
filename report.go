@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,11 @@ import (
 	"strings"
 	"time"
 )
+
+// errBodyTooLarge marks a response refused by readCappedBody for exceeding its
+// cap, so a caller that can act on that failure differently classifies it
+// without matching error text.
+var errBodyTooLarge = errors.New("reply body exceeded")
 
 // Report is one correlated incident, ready to deliver.
 type Report struct {
@@ -271,7 +277,7 @@ const narrateBodyCap = metricsBodyCap
 func readCappedBody(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("reply body exceeded %d bytes", limit)
+		return nil, fmt.Errorf("%w %d bytes", errBodyTooLarge, limit)
 	}
 	return body, err
 }
