@@ -1687,6 +1687,74 @@ func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 	})
 }
 
+// TestReconcileAllowanceRemembersBodyCapTrip pins the #388 fix: a repo whose
+// full PR bodies push a page past ghListBodyCap fails every seed scan that
+// day identically, so the first trip must be remembered and later groups
+// degrade to the process-local count without paying for another doomed scan.
+// The degrade direction (process-local under-count) matches a fresh restart
+// and stays fail-open.
+func TestReconcileAllowanceRemembersBodyCapTrip(t *testing.T) {
+	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
+	cfg := &PRConfig{DailyCap: 2}
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		chunk := strings.Repeat("a", 64<<10)
+		for i := 0; i < 65; i++ { // 4 MiB + 64 KiB, over ghListBodyCap
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	err := cfg.reconcileAllowance(context.Background(), gh, now)
+	if err == nil || !errors.Is(err, errBodyTooLarge) {
+		t.Fatalf("the first scan must pay for and report the cap trip, got %v", err)
+	}
+	if err := cfg.reconcileAllowance(context.Background(), gh, now.Add(time.Hour)); err == nil || !errors.Is(err, errSeedDayCapped) {
+		t.Fatalf("a remembered cap trip must degrade without re-scanning, got %v", err)
+	}
+	if got := gets.Load(); got != 1 {
+		t.Fatalf("a remembered cap trip must issue no further request, got %d", got)
+	}
+	if !cfg.reserveAllowance(now) {
+		t.Fatal("the degraded day must still run on the process-local count")
+	}
+	// A new day may no longer carry the oversized page, so the scan retries.
+	if err := cfg.reconcileAllowance(context.Background(), gh, now.Add(24*time.Hour)); err == nil || !errors.Is(err, errBodyTooLarge) {
+		t.Fatalf("the next day must retry the scan, got %v", err)
+	}
+	if got := gets.Load(); got != 2 {
+		t.Fatalf("expected the next day's retry to scan once, got %d requests", got)
+	}
+}
+
+// TestReconcileAllowanceRetriesTransientFailure guards the other half of the
+// #388 memory: only the cap trip is doomed and remembered. A 5xx may clear by
+// the next eligible group, so it must stay retried like any failed seed.
+func TestReconcileAllowanceRetriesTransientFailure(t *testing.T) {
+	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
+	cfg := &PRConfig{DailyCap: 2}
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	for i := 0; i < 2; i++ {
+		if err := cfg.reconcileAllowance(context.Background(), gh, now); err == nil {
+			t.Fatal("expected the seed to fail")
+		}
+	}
+	if got := gets.Load(); got != 2 {
+		t.Fatalf("a transient failure must be retried by the next group, got %d requests", got)
+	}
+}
+
 func TestDeliverPullReconcilesCapFromGitHub(t *testing.T) {
 	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
 	orig := timeNow
