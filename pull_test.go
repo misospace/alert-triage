@@ -1654,9 +1654,9 @@ func TestReconcileAllowanceScanBudgetBoundsSeedScan(t *testing.T) {
 
 func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 	// The "outlived its budget" label must name only the scan's own budget
-	// firing while the caller's context lives on: a plain API failure or the
-	// caller's deadline expiring is a different diagnosis, and mislabelling
-	// either sends an operator after the wrong bound.
+	// firing while the caller's context lives on: a plain API failure or a
+	// caller cancellation is a different diagnosis, and mislabelling either
+	// sends an operator after the wrong bound.
 	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
 
 	t.Run("plain API failure is reported as-is", func(t *testing.T) {
@@ -1672,18 +1672,22 @@ func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("the caller's own deadline is not labelled either", func(t *testing.T) {
+	t.Run("a cancelled caller is not labelled either", func(t *testing.T) {
+		// The half-of-remaining cap is always shorter than a deadline caller, so
+		// a wedged scan runs out on its own capped budget with the caller still
+		// live and IS a budget trip; a cancelled caller is the case that leaves
+		// ctx.Err() set when the scan returns, which must stay unlabelled.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done() // upstream never answers; the caller's ctx expires first
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
 		}))
 		defer srv.Close()
 		gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
 		cfg := &PRConfig{DailyCap: 2}
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 		err := cfg.reconcileAllowance(ctx, gh, now)
 		if err == nil || strings.Contains(err.Error(), "budget") {
-			t.Fatalf("the caller's own deadline must not be labelled a budget trip, got %v", err)
+			t.Fatalf("a cancelled caller must not be labelled a budget trip, got %v", err)
 		}
 	})
 }
@@ -1780,9 +1784,9 @@ func TestDeliverPullBoundsPatchFetchBudget(t *testing.T) {
 
 func TestDeliverPullDoesNotLabelNonBudgetFailures(t *testing.T) {
 	// The "outlived its budget" label must name only a step's own budget
-	// firing while the caller's context lives on: a plain API failure or the
-	// caller's deadline expiring is a different diagnosis, and mislabelling
-	// either sends an operator after the wrong bound.
+	// firing while the caller's context lives on: a plain API failure or a
+	// caller cancellation is a different diagnosis, and mislabelling either
+	// sends an operator after the wrong bound.
 	ghFor := func(t *testing.T, h http.HandlerFunc) *gitHubClient {
 		srv := httptest.NewServer(h)
 		t.Cleanup(srv.Close)
@@ -1811,14 +1815,18 @@ func TestDeliverPullDoesNotLabelNonBudgetFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("the caller's own deadline is not labelled", func(t *testing.T) {
+	t.Run("a cancelled caller is not labelled", func(t *testing.T) {
 		gh := ghFor(t, func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done() // upstream never answers; the caller's ctx expires first
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
+		// The half-of-remaining cap is shorter than a deadline caller, so a
+		// wedged scan trips its own capped budget with the caller still live
+		// and is a budget trip; a cancelled caller leaves ctx.Err() set, which
+		// must stay unlabelled.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 		if _, err := deliverPull(ctx, gh, prCfg(), triageReport()); err == nil || strings.Contains(err.Error(), "budget") {
-			t.Fatalf("the caller's own deadline must not be labelled a budget trip, got %v", err)
+			t.Fatalf("a cancelled caller must not be labelled a budget trip, got %v", err)
 		}
 	})
 }
@@ -1826,9 +1834,10 @@ func TestDeliverPullDoesNotLabelNonBudgetFailures(t *testing.T) {
 func TestRunPRStepCapsBudgetToHalfOfCallerRemaining(t *testing.T) {
 	// Read steps in sequence can sum past the caller's deadline and leave the
 	// write that follows no context, so a step whose budget outruns what the
-	// caller has left gives up at half of it, while the caller lives on. The
-	// cap is the caller's deadline in disguise, so it reports that deadline
-	// rather than claiming a budget trip.
+	// caller has left gives up at half of it, while the caller lives on. That
+	// cap is shorter than the caller's own deadline, so running out on it is a
+	// real budget trip with the caller still live — it stays labelled, not a
+	// bare caller deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -1838,10 +1847,10 @@ func TestRunPRStepCapsBudgetToHalfOfCallerRemaining(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("want the caller's deadline error, got %v", err)
+		t.Fatalf("want the step budget to fail it, got %v", err)
 	}
-	if strings.Contains(err.Error(), "budget") {
-		t.Fatalf("a step capped by the caller must not claim a budget trip: %v", err)
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("a step that runs out on its capped budget while the caller lives on must be labelled a budget trip: %v", err)
 	}
 	if elapsed > 75*time.Millisecond {
 		t.Fatalf("step ran %v; it must cap at half the caller's remaining time", elapsed)
@@ -1851,6 +1860,29 @@ func TestRunPRStepCapsBudgetToHalfOfCallerRemaining(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatal("the capped step must return while the caller's context is still live")
+	}
+}
+
+func TestRunPRStepLabelsBudgetTripUnderCallerDeadline(t *testing.T) {
+	// Production shape: a 15s step budget under a 30s PR-write caller, scaled to
+	// 100ms under 200ms. The budget is capped to about half the caller's
+	// remaining time, still fires while the caller is live, and must be labelled
+	// a budget trip rather than a bare deadline indistinguishable from the
+	// caller's own — which is what the old always-clamped `!clamped` gate caused.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := runPRStep(ctx, 100*time.Millisecond, "open PR scan", func(c context.Context) (int, error) {
+		<-c.Done()
+		return 0, c.Err()
+	})
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the step budget to fail the arm, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("a wedged step under a live caller must name its budget for the operator, got: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the step must trip its budget before the caller's deadline, leaving the caller live")
 	}
 }
 
