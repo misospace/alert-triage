@@ -1777,9 +1777,9 @@ func TestReconcileAllowanceScanBudgetBoundsSeedScan(t *testing.T) {
 
 func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 	// The "outlived its budget" label must name only the scan's own budget
-	// firing while the caller's context lives on: a plain API failure or the
-	// caller's deadline expiring is a different diagnosis, and mislabelling
-	// either sends an operator after the wrong bound.
+	// firing while the caller's context lives on: a plain API failure or a
+	// caller cancellation is a different diagnosis, and mislabelling either
+	// sends an operator after the wrong bound.
 	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
 
 	t.Run("plain API failure is reported as-is", func(t *testing.T) {
@@ -1795,20 +1795,263 @@ func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("the caller's own deadline is not labelled either", func(t *testing.T) {
+	t.Run("a cancelled caller is not labelled either", func(t *testing.T) {
+		// The half-of-remaining cap is always shorter than a deadline caller, so
+		// a wedged scan runs out on its own capped budget with the caller still
+		// live and IS a budget trip; a cancelled caller is the case that leaves
+		// ctx.Err() set when the scan returns, which must stay unlabelled.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done() // upstream never answers; the caller's ctx expires first
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
 		}))
 		defer srv.Close()
 		gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
 		cfg := &PRConfig{DailyCap: 2}
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 		err := cfg.reconcileAllowance(ctx, gh, now)
 		if err == nil || strings.Contains(err.Error(), "budget") {
-			t.Fatalf("the caller's own deadline must not be labelled a budget trip, got %v", err)
+			t.Fatalf("a cancelled caller must not be labelled a budget trip, got %v", err)
 		}
 	})
+}
+
+func TestDeliverPullBoundsOpenPRScanBudget(t *testing.T) {
+	// The recurrence scan shares the caller's PR-write budget with the write
+	// that follows it, so a wedged list must fail at the scan's own budget:
+	// running to the caller's deadline would spend the context the update or
+	// open path needs.
+	var lists, writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("state") == "open" {
+			lists.Add(1)
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
+			return
+		}
+		writes.Add(1)
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	orig := prOpenScanBudget
+	defer func() { prOpenScanBudget = orig }()
+	prOpenScanBudget = 50 * time.Millisecond
+
+	// The parent context is generous: a regression that runs the scan on the
+	// caller's deadline blocks for all of it and trips the elapsed bound.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := deliverPull(ctx, gh, prCfg(), triageReport())
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the scan budget to fail the arm, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("want the budget named in the error for the operator log, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("deliverPull blocked %v; the scan must fail at its own budget, not the caller's deadline", elapsed)
+	}
+	if lists.Load() != 1 {
+		t.Fatalf("expected exactly one scan request, got %d", lists.Load())
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("a budget-failed scan must not reach any write, got %d calls", writes.Load())
+	}
+}
+
+func TestDeliverPullBoundsPatchFetchBudget(t *testing.T) {
+	// Same shape for the authoritative-content fetch: its reads run on the
+	// shared budget before the daily-cap seed and the write, and must fail
+	// at their own bound rather than the caller's deadline.
+	var fetches, writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls":
+			_ = json.NewEncoder(w).Encode([]ghPR{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
+			fetches.Add(1)
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
+		default:
+			writes.Add(1)
+		}
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	orig := prPatchFetchBudget
+	defer func() { prPatchFetchBudget = orig }()
+	prPatchFetchBudget = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := deliverPull(ctx, gh, prCfg(), triageReport())
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the fetch budget to fail the arm, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("want the budget named in the error for the operator log, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("deliverPull blocked %v; the fetch must fail at its own budget, not the caller's deadline", elapsed)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("expected exactly one fetch request, got %d", fetches.Load())
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("a budget-failed fetch must not reach any write, got %d calls", writes.Load())
+	}
+}
+
+func TestDeliverPullDoesNotLabelNonBudgetFailures(t *testing.T) {
+	// The "outlived its budget" label must name only a step's own budget
+	// firing while the caller's context lives on: a plain API failure or a
+	// caller cancellation is a different diagnosis, and mislabelling either
+	// sends an operator after the wrong bound.
+	ghFor := func(t *testing.T, h http.HandlerFunc) *gitHubClient {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+	}
+
+	t.Run("open PR scan: plain API failure is reported as-is", func(t *testing.T) {
+		gh := ghFor(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		if _, err := deliverPull(context.Background(), gh, prCfg(), triageReport()); err == nil || strings.Contains(err.Error(), "budget") {
+			t.Fatalf("a plain API failure must not be labelled a budget trip, got %v", err)
+		}
+	})
+
+	t.Run("patch fetch: plain API failure is reported as-is", func(t *testing.T) {
+		gh := ghFor(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls" {
+				_ = json.NewEncoder(w).Encode([]ghPR{})
+				return
+			}
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		if _, err := deliverPull(context.Background(), gh, prCfg(), triageReport()); err == nil || strings.Contains(err.Error(), "budget") {
+			t.Fatalf("a plain API failure must not be labelled a budget trip, got %v", err)
+		}
+	})
+
+	t.Run("a cancelled caller is not labelled", func(t *testing.T) {
+		gh := ghFor(t, func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done() // upstream never answers; cut when the request's context does
+		})
+		// The half-of-remaining cap is shorter than a deadline caller, so a
+		// wedged scan trips its own capped budget with the caller still live
+		// and is a budget trip; a cancelled caller leaves ctx.Err() set, which
+		// must stay unlabelled.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := deliverPull(ctx, gh, prCfg(), triageReport()); err == nil || strings.Contains(err.Error(), "budget") {
+			t.Fatalf("a cancelled caller must not be labelled a budget trip, got %v", err)
+		}
+	})
+}
+
+func TestRunPRStepCapsBudgetToHalfOfCallerRemaining(t *testing.T) {
+	// Read steps in sequence can sum past the caller's deadline and leave the
+	// write that follows no context, so a step whose budget outruns what the
+	// caller has left gives up at half of it, while the caller lives on. That
+	// cap is shorter than the caller's own deadline, so running out on it is a
+	// real budget trip with the caller still live — it stays labelled, not a
+	// bare caller deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runPRStep(ctx, time.Hour, "wedged step", func(c context.Context) (int, error) {
+		<-c.Done()
+		return 0, c.Err()
+	})
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the step budget to fail it, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("a step that runs out on its capped budget while the caller lives on must be labelled a budget trip: %v", err)
+	}
+	if elapsed > 75*time.Millisecond {
+		t.Fatalf("step ran %v; it must cap at half the caller's remaining time", elapsed)
+	}
+	if elapsed < 25*time.Millisecond {
+		t.Fatalf("step gave up after %v; it may use half the caller's remaining time", elapsed)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the capped step must return while the caller's context is still live")
+	}
+}
+
+func TestRunPRStepLabelsBudgetTripUnderCallerDeadline(t *testing.T) {
+	// Production shape: a 15s step budget under a 30s PR-write caller, scaled to
+	// 100ms under 200ms. The budget is capped to about half the caller's
+	// remaining time, still fires while the caller is live, and must be labelled
+	// a budget trip rather than a bare deadline indistinguishable from the
+	// caller's own — which is what the old always-clamped `!clamped` gate caused.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := runPRStep(ctx, 100*time.Millisecond, "open PR scan", func(c context.Context) (int, error) {
+		<-c.Done()
+		return 0, c.Err()
+	})
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the step budget to fail the arm, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("a wedged step under a live caller must name its budget for the operator, got: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the step must trip its budget before the caller's deadline, leaving the caller live")
+	}
+}
+
+func TestDeliverPullLeavesWriteContextAfterSlowReads(t *testing.T) {
+	// Per-step budgets alone do not protect the write: two slow reads followed
+	// by a wedged seed can still sum past the caller's deadline. Each step
+	// takes at most half of what is left, so the open-PR write runs with the
+	// caller's context alive even when the seed scan behind it never answers.
+	var writes atomic.Int32
+	f := &fakeGH{t: t}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("state") != "open":
+			<-r.Context().Done() // the daily-cap seed never answers
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}
+		if r.Method != http.MethodGet {
+			writes.Add(1)
+		}
+		f.handle(w, r)
+	}))
+	defer srv.Close()
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	act, err := deliverPull(ctx, gh, prCfg(), triageReport())
+	if err != nil || act.Outcome != "created" {
+		t.Fatalf("the write must land while the caller's context lives on: outcome=%s err=%v", act.Outcome, err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the caller's deadline expired before the write finished")
+	}
+	if writes.Load() == 0 {
+		t.Fatal("expected the open-PR write to reach the fake API")
+	}
 }
 
 // TestReconcileAllowanceRemembersBodyCapTrip pins the #388 fix: a repo whose
