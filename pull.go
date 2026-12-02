@@ -34,6 +34,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -119,6 +120,7 @@ type PRConfig struct {
 	day           string        // calendar day ("2006-01-02") for the current cap window
 	opened        int           // PRs created within that window
 	reconciledDay string        // day already seeded from GitHub
+	seedCappedDay string        // day whose seed scan tripped the list response cap; re-scanning it is doomed
 	seeding       chan struct{} // non-nil while one seed scan is in flight; closed when it ends
 }
 
@@ -196,6 +198,13 @@ func utcDayStart(t time.Time) time.Time {
 	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 }
 
+// errSeedDayCapped reports the rest of a process-day whose seed scan tripped
+// the PR list response cap: the oversized page re-arrives on every retry, so
+// the trip is remembered and later groups degrade without scanning (issue
+// #388). The error keeps flowing to the caller's log so the degrade stays
+// visible.
+var errSeedDayCapped = errors.New("github pr count: day scan known to exceed the PR list body cap; using process-local count")
+
 // reconcileAllowance seeds the process-local counter from GitHub so the cap
 // survives a restart. A restart resets `opened` to zero while PRs opened
 // earlier that day remain on the forge, which would turn the effective cap
@@ -212,7 +221,12 @@ func utcDayStart(t time.Time) time.Time {
 // seed records reconciledDay and suppresses further calls, while a failed
 // seed records nothing and is retried by each subsequent attempt — so a day
 // whose seed keeps failing pays at most one paginated scan (bounded at 20
-// pages) per eligible group, and degrades to the process-local count.
+// pages) per eligible group, and degrades to the process-local count. The
+// exception is the response-cap trip: the oversized page re-arrives on every
+// retry, so the first trip records seedCappedDay and every later group that
+// day degrades to the process-local count without scanning (issue #388).
+// Either way the degrade is toward the process-local count, the same
+// under-count a fresh restart pays, so the cap stays fail-open.
 // Concurrent callers coalesce: the first arrival for an unseeded day runs
 // the scan while the rest wait on it, so at most one scan is in flight; a
 // waiter adopts a successful seed, and a failed one is retried by a single
@@ -233,6 +247,10 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 		if c.reconciledDay == day {
 			c.mu.Unlock()
 			return nil
+		}
+		if c.seedCappedDay == day {
+			c.mu.Unlock()
+			return errSeedDayCapped
 		}
 		if inFlight := c.seeding; inFlight != nil {
 			// A seed scan is already running — possibly for the previous
@@ -277,6 +295,9 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 				c.opened = n
 			}
 			c.reconciledDay = day
+		} else if errors.Is(err, errBodyTooLarge) {
+			c.seedCappedDay = day
+			logf("github-pr: seed scan hit the PR list body cap for %s; later groups today degrade to the process-local count without scanning", day)
 		}
 		c.mu.Unlock()
 		return err
