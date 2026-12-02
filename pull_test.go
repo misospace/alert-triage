@@ -388,6 +388,35 @@ func TestRefundAllowanceDoesNotLeakAcrossDay(t *testing.T) {
 	}
 }
 
+func TestRefundAllowanceStaleChargeLeavesUnderSpend(t *testing.T) {
+	// A stale reading charges the live window but refunds the older day it
+	// names, so the refund is a no-op and the live window keeps the count.
+	// That leak is one slot of under-spend; refunding the live window instead
+	// would hand back another caller's slot and pass the cap (issue #387).
+	c := &PRConfig{DailyCap: 2}
+	day := time.Date(2026, 8, 19, 10, 0, 0, 0, time.UTC)
+	next := day.Add(24 * time.Hour)
+	if !c.reserveAllowance(next) {
+		t.Fatal("the newer day must grant its first slot")
+	}
+	if !c.reserveAllowance(day) {
+		t.Fatal("a stale reading must still reserve, against the live window")
+	}
+	// The write the stale slot paid for failed, and its refund names the old day.
+	c.refundAllowance(day)
+	if c.day != next.UTC().Format("2006-01-02") || c.opened != 2 {
+		t.Fatalf("an old-day refund changed the live window: day=%q opened=%d", c.day, c.opened)
+	}
+	if c.reserveAllowance(next) {
+		t.Fatal("the leaked slot must err toward under-spending, never past the cap")
+	}
+	// A refund naming the window that was charged still hands the slot back.
+	c.refundAllowance(next)
+	if !c.reserveAllowance(next) {
+		t.Fatal("a refund naming the live window must free its slot")
+	}
+}
+
 // --- GitHub PR API against a fake server ---
 
 type fakeGH struct {

@@ -310,8 +310,10 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 // reading older than the live window — taken before another caller crossed
 // UTC midnight — charges that window instead of rewinding it, because the
 // write this slot pays for lands there too, and rewinding would discard the
-// reservations already taken on the newer day (issue #387). Safe for
-// concurrent callers: at most DailyCap slots can be reserved at once, and
+// reservations already taken on the newer day (issue #387). Such a charge
+// cannot be handed back: the matching refundAllowance names the older day and
+// no-ops, so a write that fails after it leaks one slot of under-spend. Safe
+// for concurrent callers: at most DailyCap slots can be reserved at once, and
 // every reservation that ends in a successful open is exactly one real PR.
 // The counter is seeded from GitHub by reconcileAllowance; this exactness
 // holds after that seed within a process-day.
