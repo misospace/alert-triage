@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1696,6 +1697,10 @@ func TestReconcileAllowanceDoesNotLabelNonBudgetFailures(t *testing.T) {
 func TestReconcileAllowanceRemembersBodyCapTrip(t *testing.T) {
 	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
 	cfg := &PRConfig{DailyCap: 2}
+	var logBuf lockedBuffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
 	var gets atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gets.Add(1)
@@ -1719,6 +1724,9 @@ func TestReconcileAllowanceRemembersBodyCapTrip(t *testing.T) {
 	if got := gets.Load(); got != 1 {
 		t.Fatalf("a remembered cap trip must issue no further request, got %d", got)
 	}
+	if n := strings.Count(logBuf.String(), "seed scan hit the PR list body cap"); n != 1 {
+		t.Fatalf("the trip must be logged once when remembered and not re-logged on degrades, got %d: %q", n, logBuf.String())
+	}
 	if !cfg.reserveAllowance(now) {
 		t.Fatal("the degraded day must still run on the process-local count")
 	}
@@ -1728,6 +1736,9 @@ func TestReconcileAllowanceRemembersBodyCapTrip(t *testing.T) {
 	}
 	if got := gets.Load(); got != 2 {
 		t.Fatalf("expected the next day's retry to scan once, got %d requests", got)
+	}
+	if !strings.Contains(logBuf.String(), "seed scan hit the PR list body cap for 2026-08-20") {
+		t.Fatalf("the next day's trip must be logged as its own remembered day, got %q", logBuf.String())
 	}
 }
 
@@ -1752,6 +1763,85 @@ func TestReconcileAllowanceRetriesTransientFailure(t *testing.T) {
 	}
 	if got := gets.Load(); got != 2 {
 		t.Fatalf("a transient failure must be retried by the next group, got %d requests", got)
+	}
+}
+
+// TestDeliverPullLogsRememberedCapDegrade pins the operator-facing half of the
+// #388 fix: a group that degrades on the remembered cap trip makes no API call,
+// so its only trace is deliverPull's error log. Every group's degrade must be
+// logged naming the process-local fallback, and the remembered error's own
+// message must name the cap reason; the first trip is logged once more when it
+// is remembered.
+func TestDeliverPullLogsRememberedCapDegrade(t *testing.T) {
+	now := time.Date(2026, 8, 19, 11, 0, 0, 0, time.UTC)
+	orig := timeNow
+	defer func() { timeNow = orig }()
+	timeNow = func() time.Time { return now }
+
+	var logBuf lockedBuffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var seedScans, creates atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("state") == "all":
+			seedScans.Add(1)
+			chunk := strings.Repeat("a", 64<<10)
+			for i := 0; i < 65; i++ { // 4 MiB + 64 KiB, over ghListBodyCap
+				if _, err := io.WriteString(w, chunk); err != nil {
+					return
+				}
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls":
+			_ = json.NewEncoder(w).Encode([]ghPR{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
+			_ = json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/git/ref/heads/main":
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": map[string]string{"sha": "headsha123"}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/contents/"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"content": base64.StdEncoding.EncodeToString([]byte(patchableManifest)), "sha": "blobsha123", "encoding": "base64", "type": "file"})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls":
+			creates.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPut:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := prCfg()
+	cfg.DailyCap = 5
+	gh := &gitHubClient{token: "t", repo: "o/r", hc: http.DefaultClient, apiURL: srv.URL}
+	for i := 0; i < 2; i++ {
+		r := triageReport()
+		if i == 1 {
+			r.Group.Alerts[0].Labels["alertname"] = "ContainerOOMKilled"
+		}
+		act, err := deliverPull(context.Background(), gh, cfg, r)
+		if err != nil || act.Outcome != "created" {
+			t.Fatalf("group %d: action=%+v err=%v; want a PR created on the process-local count", i+1, act, err)
+		}
+	}
+	if got := seedScans.Load(); got != 1 {
+		t.Fatalf("only the first group may pay for the doomed seed scan, got %d requests", got)
+	}
+	if got := creates.Load(); got != 2 {
+		t.Fatalf("both groups must still open PRs on the process-local count, got %d", got)
+	}
+	out := logBuf.String()
+	if n := strings.Count(out, "seed scan hit the PR list body cap"); n != 1 {
+		t.Fatalf("the cap trip must be logged once when remembered, got %d: %q", n, out)
+	}
+	const degrade = "github-pr: daily-cap reconciliation unavailable; using process-local count"
+	if n := strings.Count(out, degrade); n != 2 {
+		t.Fatalf("every group's degrade must be logged, got %d: %q", n, out)
+	}
+	if !strings.Contains(out, degrade+": "+errSeedDayCapped.Error()) {
+		t.Fatalf("the remembered group's log must carry the cap reason, got %q", out)
 	}
 }
 
