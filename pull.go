@@ -168,6 +168,13 @@ func utcDayStart(t time.Time) time.Time {
 // visible.
 var errSeedDayCapped = errors.New("github pr count: day scan known to exceed the PR list body cap; using process-local count")
 
+// errSeedDaySuperseded reports a seed whose calendar day the cap window has
+// already rolled past: folding it would rewind the window and discard the
+// reservations taken there, so the count is dropped and nothing is reconciled
+// (issue #387). Callers degrade to the process-local count like any failed
+// seed, and the live day is seeded by its own callers.
+var errSeedDaySuperseded = errors.New("github pr count: seed day superseded by a newer cap window; using process-local count")
+
 // reconcileAllowance seeds the process-local counter from GitHub so the cap
 // survives a restart. A restart resets `opened` to zero while PRs opened
 // earlier that day remain on the forge, which would turn the effective cap
@@ -180,6 +187,14 @@ var errSeedDayCapped = errors.New("github pr count: day scan known to exceed the
 // digest at a time, but shutdown's drainBuffer can overlap its last
 // in-flight delivery, so a concurrent reservation is possible, not just
 // theoretical.
+// The fold only ever moves the window forward. If a concurrent reservation
+// rolls the window to a newer day while a scan for the old day is in flight,
+// folding that stale count would rewind the window, discard the newer day's
+// reservations, and leave the caller's matching refund a no-op — the day
+// under-counts and can exceed the cap (issue #387). The stale seed is instead
+// dropped as errSeedDaySuperseded and its day left unmarked, so the live day
+// is seeded by its own callers. A caller whose reading is already older than
+// the window degrades the same way without paying for a doomed scan.
 // A seed succeeds at most once per process per calendar day: a successful
 // seed records reconciledDay and suppresses further calls, while a failed
 // seed records nothing and is retried by each subsequent attempt — so a day
@@ -214,6 +229,10 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 		if c.seedCappedDay == day {
 			c.mu.Unlock()
 			return errSeedDayCapped
+		}
+		if c.day > day {
+			c.mu.Unlock()
+			return errSeedDaySuperseded
 		}
 		if inFlight := c.seeding; inFlight != nil {
 			// A seed scan is already running — possibly for the previous
@@ -257,7 +276,17 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 		}
 
 		c.mu.Lock()
-		if err == nil {
+		switch {
+		case err != nil:
+			if errors.Is(err, errBodyTooLarge) {
+				c.seedCappedDay = day
+				logf("github-pr: seed scan hit the PR list body cap for %s; later groups today degrade to the process-local count without scanning", day)
+			}
+		case c.day > day:
+			// A reservation rolled the window past the scanned day mid-flight;
+			// the live day must not be marked reconciled by another day's seed.
+			err = errSeedDaySuperseded
+		default:
 			if c.day != day {
 				c.day = day
 				c.opened = 0
@@ -266,9 +295,6 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 				c.opened = n
 			}
 			c.reconciledDay = day
-		} else if errors.Is(err, errBodyTooLarge) {
-			c.seedCappedDay = day
-			logf("github-pr: seed scan hit the PR list body cap for %s; later groups today degrade to the process-local count without scanning", day)
 		}
 		c.mu.Unlock()
 		return err
@@ -280,16 +306,20 @@ func (c *PRConfig) reconcileAllowance(ctx context.Context, gh *gitHubClient, now
 // when the cap is already spent. The slot is *reserved*, not yet spent: the
 // caller must call refundAllowance if the write it reserved for ultimately
 // fails, so a branch/file/PR creation error does not burn the day's budget.
-// Updates to existing PRs never call this. Safe for concurrent callers: at
-// most DailyCap slots can be reserved at once, and every reservation that ends
-// in a successful open is exactly one real PR. The counter is seeded from
-// GitHub by reconcileAllowance; this exactness holds after that seed within a
-// process-day.
+// Updates to existing PRs never call this. The window only rolls forward: a
+// reading older than the live window — taken before another caller crossed
+// UTC midnight — charges that window instead of rewinding it, because the
+// write this slot pays for lands there too, and rewinding would discard the
+// reservations already taken on the newer day (issue #387). Safe for
+// concurrent callers: at most DailyCap slots can be reserved at once, and
+// every reservation that ends in a successful open is exactly one real PR.
+// The counter is seeded from GitHub by reconcileAllowance; this exactness
+// holds after that seed within a process-day.
 func (c *PRConfig) reserveAllowance(now time.Time) bool {
 	day := now.UTC().Format("2006-01-02")
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.day != day {
+	if c.day < day {
 		c.day = day
 		c.opened = 0
 	}
@@ -303,7 +333,9 @@ func (c *PRConfig) reserveAllowance(now time.Time) bool {
 // refundAllowance gives a reserved slot back after the write it was reserved
 // for failed. It uses the same `now` the reservation took: if the window has
 // since rolled to a new calendar day (reset by another call's reservation)
-// there is nothing to hand back, so it is left alone.
+// there is nothing to hand back, so it is left alone. A reservation taken on
+// a stale reading charged the live window but refunds the same way; the
+// leaked count errs toward under-spending, never past the cap.
 func (c *PRConfig) refundAllowance(now time.Time) {
 	day := now.UTC().Format("2006-01-02")
 	c.mu.Lock()
