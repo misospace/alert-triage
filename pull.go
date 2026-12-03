@@ -668,39 +668,19 @@ type ghPR struct {
 	} `json:"base"`
 }
 
+// body gives the shared marker scan one way to read the row text it matches
+// on; see scanMarkerRow.
+func (p ghPR) body() string { return p.Body }
+
 // findOpenPR lists open PRs and returns the one whose body carries the
 // signature marker, paginating via the Link header. A recurrence must still be
 // found past page 1: stopping at the first page is what would let a re-fire
 // open a duplicate once the repo outgrows 100 open PRs. The caller bounds
 // this scan on prOpenScanBudget inside the shared PR-write context.
 func (g *gitHubClient) findOpenPR(ctx context.Context, sig string) (*ghPR, error) {
-	marker := fmt.Sprintf(prMarker, sig)
-	page := 1
-	for {
-		prs, next, hasNext, err := g.listPRs(ctx, page, 100)
-		if err != nil {
-			return nil, err
-		}
-		for i := range prs {
-			if strings.Contains(prs[i].Body, marker) {
-				return &prs[i], nil
-			}
-		}
-		if !hasNext {
-			return nil, nil
-		}
-		// A non-advancing rel="next" (pinned, backwards, or page-less) would
-		// spin the scan until the delivery deadline; fail closed to "no
-		// existing PR" — a duplicate proposal beats a spun flush — visibly.
-		if next <= page {
-			logf("github-pr: open-PR scan stopped at page %d: rel=next did not advance (%d)", page, next)
-			return nil, nil
-		}
-		page = next
-		if page > 20 { // safety: 2000 open PRs is enough
-			return nil, nil
-		}
-	}
+	return scanMarkerRow(ctx, "github-pr: open-PR", func(page int) ([]ghPR, int, bool, error) {
+		return g.listPRs(ctx, page, 100)
+	}, fmt.Sprintf(prMarker, sig))
 }
 
 // listPRsByCreatedDesc returns one page of PRs across every state, newest
@@ -1041,17 +1021,7 @@ func (g *gitHubClient) createPR(ctx context.Context, head, base, title, body str
 // second PR and never consumes the daily budget.
 func (g *gitHubClient) updatePR(ctx context.Context, pr *ghPR, r Report, digestURL string) error {
 	body := fmt.Sprintf("Re-fire for signature `%s`.\n\n%s", r.Group.Signature(), prUpdateBody(r, digestURL))
-	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments", g.apiURL, g.repo, pr.Number)
-	payload := map[string]string{"body": body}
-	resp, err := g.doRequest(ctx, http.MethodPost, u, payload)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return githubStatusError("github pr comment", resp)
-	}
-	return nil
+	return g.postIssueComment(ctx, pr.Number, body, "github pr comment")
 }
 
 func prTitle(r Report) string {
