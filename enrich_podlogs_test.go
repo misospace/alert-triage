@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestFetchPodLogs_empty(t *testing.T) {
@@ -337,5 +339,119 @@ func TestFetchPodLogsConcurrentCallersDoNotRace(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("fetchPodLogs did not return from caller %d within deadline", i)
 		}
+	}
+}
+
+// Issue #384: the byte cap used to cut with no marker, so a log truncated
+// mid-line reached the model as if it were the whole tail.
+func TestCapLogBody(t *testing.T) {
+	const marker = logTruncationMarker
+
+	t.Run("under cap unchanged no marker", func(t *testing.T) {
+		in := []byte("line one\nline two\n")
+		got := capLogBody(in, false)
+		if got != "line one\nline two" {
+			t.Errorf("capLogBody = %q, want trimmed input", got)
+		}
+	})
+
+	t.Run("exactly at cap no marker", func(t *testing.T) {
+		in := []byte(strings.Repeat("x", podLogByteCap))
+		got := capLogBody(in, false)
+		if strings.Contains(got, marker) {
+			t.Errorf("a body that lost no bytes must not carry the marker: %q", got[len(got)-40:])
+		}
+	})
+
+	t.Run("over cap carries marker inside budget", func(t *testing.T) {
+		body := ""
+		for i := 0; len(body) < 3*podLogByteCap; i++ {
+			body += fmt.Sprintf("log line %d payload\n", i)
+		}
+		got := capLogBody([]byte(body), true)
+		if !strings.HasSuffix(got, marker) {
+			t.Errorf("truncated body lacks the marker: %q", got[len(got)-60:])
+		}
+		if len(got) > podLogByteCap {
+			t.Errorf("marker pushed the body past the cap: %d bytes", len(got))
+		}
+		if !strings.HasPrefix(got, "log line 0 payload") {
+			t.Errorf("truncated body lost its head: %q", got[:40])
+		}
+	})
+
+	t.Run("cut lands on a line boundary", func(t *testing.T) {
+		window := podLogByteCap - len(marker)
+		body := strings.Repeat("filler\n", (window-64)/7) + "trailing line that runs past the cut and must not survive half-written\n"
+		got := capLogBody([]byte(body), true)
+		kept := strings.TrimSuffix(got, marker)
+		if strings.Contains(kept, "trailing line") {
+			t.Errorf("the partial trailing line survived the cut: %q", kept[len(kept)-80:])
+		}
+		if !strings.HasSuffix(kept, "filler") {
+			t.Errorf("kept body does not end at a line boundary: %q", kept[len(kept)-40:])
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("cut is not valid UTF-8")
+		}
+	})
+
+	t.Run("single oversized line keeps the budget", func(t *testing.T) {
+		// Cutting at the last newline when there is only one would collapse
+		// the evidence to nothing, so the rune-boundary fallback must hold.
+		got := capLogBody([]byte(strings.Repeat("ø", 4*podLogByteCap)), true)
+		if !strings.HasSuffix(got, marker) {
+			t.Errorf("oversized single line lacks the marker")
+		}
+		if len(got) < podLogByteCap/2 {
+			t.Errorf("cut collapsed the body to %d bytes", len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("cut split a multi-byte rune")
+		}
+	})
+
+	t.Run("mid-rune cut stays valid UTF-8", func(t *testing.T) {
+		window := podLogByteCap - len(marker)
+		in := []byte(strings.Repeat("a", window-1) + strings.Repeat("é", 100))
+		got := capLogBody(in, true)
+		if !utf8.ValidString(got) {
+			t.Errorf("truncated body is not valid UTF-8")
+		}
+		if strings.ContainsRune(got, utf8.RuneError) {
+			t.Errorf("truncated body carries a replacement rune")
+		}
+	})
+
+	t.Run("secrets stripped before the marker", func(t *testing.T) {
+		in := []byte("api_key=supersecret\n" + strings.Repeat("x", 3*podLogByteCap))
+		got := capLogBody(in, true)
+		if strings.Contains(got, "supersecret") {
+			t.Errorf("secret survived truncation: %q", got[:60])
+		}
+	})
+}
+
+func TestFetchPodLogs_truncatedMarker(t *testing.T) {
+	body := ""
+	for i := 0; len(body) < 2*podLogByteCap; i++ {
+		body += fmt.Sprintf("container log %d\n", i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	k := &kube{base: srv.URL + "/", token: "tok", hc: http.DefaultClient}
+	got, _ := k.fetchPodLogs(context.Background(), []podLogSpec{{Namespace: "ns", Name: "pod"}}, DefaultPodLogConcurrency)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 log, got %d", len(got))
+	}
+	log := got["ns/pod"]
+	if !strings.HasSuffix(log, logTruncationMarker) {
+		t.Errorf("over-cap log lacks the truncation marker: %q", log[len(log)-60:])
+	}
+	if !utf8.ValidString(log) {
+		t.Errorf("truncated pod log is not valid UTF-8")
 	}
 }

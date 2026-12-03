@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,10 +10,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // podLogTail is the maximum number of lines to fetch per unhealthy pod.
 const podLogTail = 20
+
+// podLogByteCap bounds the log body kept per pod. A single line can exceed it,
+// so exceeding the cap is a truncation the reader must be told about, not a
+// silent fact (issue #384).
+const podLogByteCap = 4096
+
+// logTruncationMarker ends a body cut by podLogByteCap, inside the cap. The
+// fenced log block is quoted data, so a tail that merely stops mid-sentence
+// reads to the model as the whole story.
+const logTruncationMarker = "\n... (log truncated)"
 
 // DefaultPodLogConcurrency caps how many per-pod log GETs run at once inside
 // a single fetchPodLogs call. The reads run in parallel so one stalled
@@ -55,6 +67,52 @@ type podLogSpec struct {
 type podLogProvenance struct {
 	Container string
 	Stream    string // "current" or "previous"
+}
+
+// readCapped reads at most n bytes and reports whether the body continued
+// past them. A plain LimitReader cannot tell "exactly n" from "at least n",
+// which is why reads at the cap used to truncate silently.
+func readCapped(r io.Reader, n int) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(n)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	more := len(data) > n
+	if more {
+		data = data[:n]
+	}
+	return data, more, nil
+}
+
+// capLogBody redacts b and, when the read hit podLogByteCap (more, which the
+// reader derives and this trusts), cuts it so that a truncation marker still
+// fits inside the cap. The cut prefers a line break costing at most half the
+// budget — a half line would otherwise end a tail that reads as complete
+// lines — and otherwise a UTF-8 rune boundary, so the result always decodes.
+func capLogBody(b []byte, more bool) string {
+	if !more {
+		return stripSecrets(strings.TrimSpace(string(b)))
+	}
+	window := min(len(b), podLogByteCap-len(logTruncationMarker))
+	keep := window
+	if nl := bytes.LastIndexByte(b[:window], '\n'); nl >= window/2 {
+		keep = nl
+	}
+	body := stripSecrets(strings.TrimSpace(string(trimPartialRune(b[:keep]))))
+	return body + logTruncationMarker
+}
+
+// trimPartialRune drops a trailing partial rune so a cap landing mid-rune
+// does not emit invalid UTF-8. A real U+FFFD decodes with size 3 and stays.
+func trimPartialRune(b []byte) []byte {
+	for len(b) > 0 {
+		r, size := utf8.DecodeLastRune(b)
+		if r != utf8.RuneError || size > 1 {
+			break
+		}
+		b = b[:len(b)-1]
+	}
+	return b
 }
 
 // fetchPodLogs retrieves the tail of each pod's failure-evidence log. It
@@ -146,16 +204,16 @@ func (k *kube) fetchPodLogs(ctx context.Context, specs []podLogSpec, concurrency
 				resp.Body.Close()
 				return
 			}
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			data, more, err := readCapped(resp.Body, podLogByteCap)
 			resp.Body.Close()
 			if err != nil {
 				return
 			}
 			// Write to the shared map under the lock: only the dispatch is
-			// concurrent, the 4096-byte cap and secret stripping are
-			// unchanged from the serial walk.
+			// concurrent; the cap, secret stripping, and truncation marker are
+			// per body.
 			mu.Lock()
-			logs[key] = stripSecrets(strings.TrimSpace(string(data)))
+			logs[key] = capLogBody(data, more)
 			mu.Unlock()
 		}(key, path)
 		// Provenance is derived from the spec, so it is recorded before
