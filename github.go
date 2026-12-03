@@ -80,6 +80,10 @@ type ghIssue struct {
 	PullRequest *ghPullRef `json:"pull_request"`
 }
 
+// body gives the shared marker scan one way to read the row text it matches
+// on: ghIssue and ghPR carry the same body field under the same JSON key.
+func (i ghIssue) body() string { return i.Body }
+
 // ghPullRef reads just enough of a pull-request row's pull_request object;
 // the pointer's presence is the whole judgement, so the fields exist only to
 // give it a decodable shape.
@@ -429,32 +433,9 @@ func sanitizedMetadata(m map[string]string) map[string]string {
 // match; the API caps results at 100 per page which is fine for the
 // steady-state of an alert-triage queue.
 func (g *gitHubClient) findOpenIssue(ctx context.Context, sig string) (*ghIssue, error) {
-	marker := fmt.Sprintf(signatureMarker, sig)
-	page := 1
-	for {
-		issues, next, hasNext, err := g.listIssues(ctx, page, 100, "open")
-		if err != nil {
-			return nil, err
-		}
-		for i := range issues {
-			if strings.Contains(issues[i].Body, marker) {
-				return &issues[i], nil
-			}
-		}
-		if !hasNext {
-			return nil, nil
-		}
-		// A non-advancing rel="next" (pinned, backwards, or page-less) would
-		// spin the scan until the context expires; stop as if not found.
-		if next <= page {
-			logf("github: open-issue scan stopped at page %d: rel=next did not advance (%d)", page, next)
-			return nil, nil
-		}
-		page = next
-		if page > 20 { // safety: 2000 open issues is enough
-			return nil, nil
-		}
-	}
+	return scanMarkerRow(ctx, "github: open-issue", func(page int) ([]ghIssue, int, bool, error) {
+		return g.listIssues(ctx, page, 100, "open")
+	}, fmt.Sprintf(signatureMarker, sig))
 }
 
 // ghListBodyCap bounds how much of a paginated GitHub list response (issues,
@@ -469,6 +450,48 @@ const ghListBodyCap = metricsBodyCap
 // ceiling sits far below the bulk caps and anything larger is a misbehaving
 // endpoint, not a real reply.
 const ghSmallBodyCap = 64 << 10
+
+// scanMarkerRow walks a paginated GitHub list and returns the first row whose
+// body carries marker, or (nil, nil) when no row on any page does. The issue
+// and PR dedup scans (findOpenIssue, findOpenPR) are the same walk — the same
+// stop rules, marker match and page bound, differing only in the lister each
+// drives, the marker it seeks and the label its journal line carries — so the
+// walk lives here once and a change to it cannot fall out of step between the
+// two arms. label prefixes the non-advancing rel="next" line so each scan
+// keeps the exact journal wording it produced before, the way listPage keeps
+// each lister's error label.
+//
+// Every stop reads as "no match": no rel="next" at all; a rel="next" that
+// does not advance (pinned, backwards, or page-less — the scan would
+// otherwise spin until the caller's context expires); and 20 pages, which is
+// 2000 rows at the per_page=100 both callers pass.
+func scanMarkerRow[T interface{ body() string }](ctx context.Context, label string, list func(page int) ([]T, int, bool, error), marker string) (*T, error) {
+	page := 1
+	for {
+		rows, next, hasNext, err := list(page)
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			if strings.Contains(rows[i].body(), marker) {
+				return &rows[i], nil
+			}
+		}
+		if !hasNext {
+			return nil, nil
+		}
+		// A non-advancing rel="next" (pinned, backwards, or page-less) would
+		// spin the scan until the context expires; stop as if not found.
+		if next <= page {
+			logf("%s scan stopped at page %d: rel=next did not advance (%d)", label, page, next)
+			return nil, nil
+		}
+		page = next
+		if page > 20 {
+			return nil, nil
+		}
+	}
+}
 
 // listPage fetches one page of a paginated GitHub list endpoint, decodes the
 // reply into out, and returns the Link header's rel="next" page number with
@@ -597,15 +620,23 @@ func (g *gitHubClient) createIssue(ctx context.Context, title, body string, labe
 }
 
 func (g *gitHubClient) comment(ctx context.Context, number int, body string) error {
-	payload := map[string]string{"body": body}
+	return g.postIssueComment(ctx, number, body, "github comment")
+}
+
+// postIssueComment posts one comment on an issue. A PR comment is an issue
+// comment on GitHub's API, so the single POST — URL, payload, status
+// handling — serves both the incident re-fire note (comment) and the PR
+// re-fire note (updatePR); each caller keeps the exact status-error label it
+// produced before, the way listPage keeps each lister's label.
+func (g *gitHubClient) postIssueComment(ctx context.Context, number int, body, label string) error {
 	u := fmt.Sprintf("%s/repos/%s/issues/%d/comments", g.apiURL, g.repo, number)
-	resp, err := g.doRequest(ctx, http.MethodPost, u, payload)
+	resp, err := g.doRequest(ctx, http.MethodPost, u, map[string]string{"body": body})
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return githubStatusError("github comment", resp)
+		return githubStatusError(label, resp)
 	}
 	return nil
 }
