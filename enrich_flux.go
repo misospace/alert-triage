@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	pathpkg "path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -600,6 +601,14 @@ type kustomizationSpec struct {
 	} `json:"dependsOn"`
 }
 
+// clone detaches the spec's slices from any copy of it, so the flush memo
+// and its callers never share a backing array (issue #395 review).
+func (s kustomizationSpec) clone() kustomizationSpec {
+	s.Components = slices.Clone(s.Components)
+	s.DependsOn = slices.Clone(s.DependsOn)
+	return s
+}
+
 // The refused values get their own errors so that a caller can tell a
 // refused value from an object that is genuinely absent: the read failed
 // before the request was built, so nothing is known about the Kustomization
@@ -650,7 +659,8 @@ type kustomizationResult struct {
 // and no request is sent, so every caller degrades to no Kustomization
 // rather than to evidence about some other object. The attempted read,
 // failure included, is memoized on the flush copy, so groups sharing a
-// Kustomization cost one GET (issue #395).
+// Kustomization cost one GET (issue #395); each caller receives a cloned
+// spec, so the memoized slices are not shared between callers.
 func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomizationSpec, string, error) {
 	if !fluxPathSegment(ns) {
 		return kustomizationSpec{}, "", errKustomizationNamespaceRefused
@@ -661,7 +671,7 @@ func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomiz
 	key := kustomizationKey{ns: ns, name: name}
 	if k.flush != nil {
 		if r, ok := k.flush.kuz[key]; ok {
-			return r.spec, r.revision, r.err
+			return r.spec.clone(), r.revision, r.err
 		}
 	}
 	var kuz struct {
@@ -677,7 +687,7 @@ func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomiz
 	if err != nil {
 		return kustomizationSpec{}, "", err
 	}
-	return kuz.Spec, kuz.Status.LastAppliedRevision, nil
+	return kuz.Spec.clone(), kuz.Status.LastAppliedRevision, nil
 }
 
 // fluxSourceNamespace returns the namespace the source object a Kustomization

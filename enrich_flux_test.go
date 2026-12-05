@@ -3392,6 +3392,43 @@ func TestFlushMemoKeysSourceReadsByPathSegment(t *testing.T) {
 	}
 }
 
+// The memo hands every caller in the flush the outcome of one read, so each
+// caller must receive its own copy of the spec's slices: writing through one
+// caller's result may not rewrite the memo the next group reads
+// (issue #395 review).
+func TestFlushKustomizationMemoHandsFreshSlices(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","components":["apps/base","apps/web/overlay"],"dependsOn":[{"name":"base","namespace":"flux-system"}]},"status":{"lastAppliedRevision":"main@sha1:0123456789abcdef0123456789abcdef01234567"}}`)
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	first, _, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	first.Components[0] = "tampered"
+	first.DependsOn[0].Name = "tampered"
+
+	second, _, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if got := second.Components; len(got) != 2 || got[0] != "apps/base" || got[1] != "apps/web/overlay" {
+		t.Errorf("components through the memo = %v, want the read values", got)
+	}
+	if got := second.DependsOn; len(got) != 1 || got[0].Name != "base" || got[0].Namespace != "flux-system" {
+		t.Errorf("dependsOn through the memo = %v, want the read values", got)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Kustomization read %d times, want 1 per flush", got)
+	}
+}
+
 // Memoization must not move the segment checks behind the cache: a refused
 // Kustomization name or source address sends no request, ever, and repeats
 // of the refused lookup keep returning the same sentinel to their own call
