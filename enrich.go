@@ -848,10 +848,13 @@ func alertNamespace(a Alert) string {
 }
 
 // flushReads memoizes the cluster reads every group of one flush shares: the
-// namespace pod listings and the node list. Node attribution lists each
-// alert namespace once, and every group then listed its namespaces again, so
-// one flush with N groups on M shared namespaces cost (N+1)*M pod listings
-// and N node lists instead of M and 1 (issue #374).
+// namespace pod listings, the node list, and the Flux Kustomization and
+// source objects each group's GitOps evidence reads. Node attribution lists
+// each alert namespace once, and every group then listed its namespaces again,
+// so one flush with N groups on M shared namespaces cost (N+1)*M pod listings
+// and N node lists instead of M and 1 (issue #374); a rollout spreading one
+// app's pods over several groups read the same Kustomization and its source
+// once per group the same way (issue #395).
 //
 // The first read of a namespace wins for the whole flush, failures included.
 // Pods that arrive or leave between groups are not the evidence a digest
@@ -862,6 +865,8 @@ func alertNamespace(a Alert) string {
 type flushReads struct {
 	pods  map[string]podsResult
 	nodes *nodesResult
+	kuz   map[kustomizationKey]kustomizationResult
+	src   map[fluxSourceKey]fluxSourceResult
 }
 
 type podsResult struct {
@@ -874,17 +879,22 @@ type nodesResult struct {
 	inspected bool
 }
 
-// withFlush returns a copy of the client whose pod and node reads are
-// memoized for one flush. The receiver is untouched: the drain overlap in
-// issue #146 means a second process can run while a canceled one is still
-// unwinding, so per-flush state travels on a copy one process owns, never on
-// the shared struct. Use the returned client for every read of the flush.
+// withFlush returns a copy of the client whose pod, node and Flux object
+// reads are memoized for one flush. The receiver is untouched: the drain
+// overlap in issue #146 means a second process can run while a canceled one
+// is still unwinding, so per-flush state travels on a copy one process owns,
+// never on the shared struct. Use the returned client for every read of the
+// flush.
 func (k *kube) withFlush() *kube {
 	if k == nil {
 		return nil
 	}
 	c := *k
-	c.flush = &flushReads{pods: map[string]podsResult{}}
+	c.flush = &flushReads{
+		pods: map[string]podsResult{},
+		kuz:  map[kustomizationKey]kustomizationResult{},
+		src:  map[fluxSourceKey]fluxSourceResult{},
+	}
 	return &c
 }
 
