@@ -623,6 +623,21 @@ func kustomizationFailureReason(err error) string {
 	return "Flux Kustomization not found: " + truncate(err.Error(), 160)
 }
 
+// kustomizationKey addresses one Flux Kustomization read in the flush memo.
+// Both fields are validated as one path segment before a read is built, so
+// a key component can never carry the separator and collide with another
+// object.
+type kustomizationKey struct{ ns, name string }
+
+// kustomizationResult is one Kustomization read's outcome, failures
+// included: a Kustomization the apiserver refuses or lacks is refused once
+// per flush, the flushReads rule from issue #374 (issue #395).
+type kustomizationResult struct {
+	spec     kustomizationSpec
+	revision string
+	err      error
+}
+
 // fluxKustomization reads one Flux Kustomization and returns its spec plus
 // the status revision it currently reconciles at. Callers that only want the
 // repo+path pair should go through fluxPath, so a failed lookup is never
@@ -633,7 +648,9 @@ func kustomizationFailureReason(err error) string {
 // segment before use: a value carrying a separator addresses a different
 // object than the one the pod names. A refused value fails the read outright
 // and no request is sent, so every caller degrades to no Kustomization
-// rather than to evidence about some other object.
+// rather than to evidence about some other object. The attempted read,
+// failure included, is memoized on the flush copy, so groups sharing a
+// Kustomization cost one GET (issue #395).
 func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomizationSpec, string, error) {
 	if !fluxPathSegment(ns) {
 		return kustomizationSpec{}, "", errKustomizationNamespaceRefused
@@ -641,13 +658,23 @@ func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomiz
 	if !fluxPathSegment(name) {
 		return kustomizationSpec{}, "", errKustomizationNameRefused
 	}
+	key := kustomizationKey{ns: ns, name: name}
+	if k.flush != nil {
+		if r, ok := k.flush.kuz[key]; ok {
+			return r.spec, r.revision, r.err
+		}
+	}
 	var kuz struct {
 		Spec   kustomizationSpec `json:"spec"`
 		Status struct {
 			LastAppliedRevision string `json:"lastAppliedRevision"`
 		} `json:"status"`
 	}
-	if err := k.get(ctx, "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/"+ns+"/kustomizations/"+name, &kuz); err != nil {
+	err := k.get(ctx, "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/"+ns+"/kustomizations/"+name, &kuz)
+	if k.flush != nil {
+		k.flush.kuz[key] = kustomizationResult{spec: kuz.Spec, revision: kuz.Status.LastAppliedRevision, err: err}
+	}
+	if err != nil {
 		return kustomizationSpec{}, "", err
 	}
 	return kuz.Spec, kuz.Status.LastAppliedRevision, nil
@@ -764,6 +791,23 @@ var (
 // before issue #318, so its output stays the absence it always was.
 var errFluxPathUnresolved = errors.New("flux kustomization does not resolve to a repo path")
 
+// fluxSourceKey addresses one Flux source-object read in the flush memo.
+// The group and kind are the post-default values that determine the path —
+// a sourceRef that names no group and no kind and one that names
+// source.toolkit.fluxcd.io GitRepository address the same object and must
+// share one read — and every component is validated as one path segment
+// before a read is built, so no component can carry the separator and
+// collide with another object.
+type fluxSourceKey struct{ ns, group, kind, name string }
+
+// fluxSourceResult is one source-object read's outcome, failure included: a
+// source the apiserver refuses or lacks is refused once per flush, the
+// flushReads rule from issue #374 (issue #395).
+type fluxSourceResult struct {
+	url string
+	err error
+}
+
 // fluxSourceURL reads the source object a Kustomization's sourceRef names and
 // returns its spec.url. An empty kind defaults to GitRepository and an empty
 // group to source.toolkit.fluxcd.io, matching the sourceRef defaults Flux
@@ -797,6 +841,9 @@ var errFluxPathUnresolved = errors.New("flux kustomization does not resolve to a
 // output: the same commit-relevance reason, no path and no marker. An
 // absent group or kind is not an absence at all but Flux's own default,
 // applied before the checks, so the check judges the value actually sent.
+// The attempted read, failure included, is memoized on the flush copy keyed
+// on those defaulted values, so groups sharing a source cost one GET (issue
+// #395).
 func (k *kube) fluxSourceURL(ctx context.Context, ns, group, srcKind, srcName string) (string, error) {
 	if group == "" {
 		group = fluxSourceGroupDefault
@@ -837,13 +884,23 @@ func (k *kube) fluxSourceURL(ctx context.Context, ns, group, srcKind, srcName st
 		return "", errors.New("flux source name is not a valid path segment")
 	}
 	plural := pluralLower(srcKind)
+	key := fluxSourceKey{ns: ns, group: group, kind: srcKind, name: srcName}
+	if k.flush != nil {
+		if r, ok := k.flush.src[key]; ok {
+			return r.url, r.err
+		}
+	}
 	var src struct {
 		Spec struct {
 			URL string `json:"url"`
 		} `json:"spec"`
 	}
 	p := "/apis/" + group + "/" + fluxSourceGroupVersion(group) + "/namespaces/" + ns + "/" + plural + "/" + srcName
-	if err := k.get(ctx, p, &src); err != nil {
+	err := k.get(ctx, p, &src)
+	if k.flush != nil {
+		k.flush.src[key] = fluxSourceResult{url: src.Spec.URL, err: err}
+	}
+	if err != nil {
 		return "", err
 	}
 	return src.Spec.URL, nil

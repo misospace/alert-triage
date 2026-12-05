@@ -3257,3 +3257,127 @@ func TestEnrichReportsRefusedFluxSourceRef(t *testing.T) {
 		t.Errorf("expected the topology echo of the refused namespace inside the untrusted fence:\n%s", evidence)
 	}
 }
+
+// A rollout spreads one app's pods over several groups, and each group's
+// GitOps walks — repo paths, Kustomization topology, commit relevance — read
+// the Kustomization they resolved to plus its source object: N groups cost
+// 2N GETs per flush for two objects. The flush memo reads each object once
+// per flush, failures included, and every group still sees the evidence and
+// the degradation it saw before memoization (issue #395).
+func TestFlushReadsShareFluxObjectsAcrossGroups(t *testing.T) {
+	var webKuzHits, srcHits, ghostKuzHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/web":
+			webKuzHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","sourceRef":{"kind":"GitRepository","name":"config","namespace":"sources"}},"status":{"lastAppliedRevision":"main@sha1:0123456789abcdef0123456789abcdef01234567"}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			srcHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://github.com/example/web-src"}}`)
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/ghost":
+			ghostKuzHits.Add(1)
+			http.NotFound(w, r)
+		case "/api/v1/namespaces/apps/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"web-0","namespace":"apps","annotations":{"kustomize.toolkit.fluxcd.io/name":"web","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/batch/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"web-1","namespace":"batch","annotations":{"kustomize.toolkit.fluxcd.io/name":"web","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/jobs/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"g-0","namespace":"jobs","annotations":{"kustomize.toolkit.fluxcd.io/name":"ghost","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/cron/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"g-1","namespace":"cron","annotations":{"kustomize.toolkit.fluxcd.io/name":"ghost","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	gh := &gitHubClient{token: "t", repo: "owner/repo", hc: &http.Client{}, apiURL: "http://unused.invalid"}
+
+	group := func(ns, pod string) Group {
+		return Group{
+			Namespaces: []string{ns},
+			Alerts: []Alert{{Fingerprint: "fp-" + ns, Labels: map[string]string{
+				"alertname": "KubePodNotReady", "namespace": ns, "pod": pod,
+			}}},
+		}
+	}
+
+	eA := k.Enrich(context.Background(), group("apps", "web-0"), time.Hour, &Config{}, gh)
+	eB := k.Enrich(context.Background(), group("batch", "web-1"), time.Hour, &Config{}, gh)
+	eC := k.Enrich(context.Background(), group("jobs", "g-0"), time.Hour, &Config{}, gh)
+	eD := k.Enrich(context.Background(), group("cron", "g-1"), time.Hour, &Config{}, gh)
+
+	if got := webKuzHits.Load(); got != 1 {
+		t.Errorf("shared Kustomization read %d times, want 1 per flush", got)
+	}
+	if got := srcHits.Load(); got != 1 {
+		t.Errorf("shared GitRepository read %d times, want 1 per flush", got)
+	}
+	if got := ghostKuzHits.Load(); got != 1 {
+		t.Errorf("missing Kustomization read %d times, want the failure cached per flush", got)
+	}
+	for i, e := range []Enrichment{eA, eB} {
+		if len(e.RepoPaths) != 1 || e.RepoPaths[0] != "https://github.com/example/web-src/apps/web" {
+			t.Errorf("group %d RepoPaths = %#v, want the shared repo path", i, e.RepoPaths)
+		}
+		if len(e.KustomizationTopology) != 1 {
+			t.Errorf("group %d lost the topology record through the memo: %#v", i, e.KustomizationTopology)
+		}
+		if len(e.CommitRelevance) != 1 {
+			t.Errorf("group %d lost commit relevance through the memo: %#v", i, e.CommitRelevance)
+		}
+	}
+	// A cached failure keeps the absence: no path, no record, and the
+	// relevance still states at its own site why the Kustomization failed.
+	for i, e := range []Enrichment{eC, eD} {
+		if len(e.RepoPaths) != 0 || len(e.KustomizationTopology) != 0 {
+			t.Errorf("group %d: a missing Kustomization must stay absent, got paths %#v topology %#v", i, e.RepoPaths, e.KustomizationTopology)
+		}
+		if len(e.CommitRelevance) != 1 || !strings.HasPrefix(e.CommitRelevance[0].Reason, "Flux Kustomization not found:") {
+			t.Errorf("group %d: cached failure lost its reason: %#v", i, e.CommitRelevance)
+		}
+	}
+}
+
+// Memoization must not move the segment checks behind the cache: a refused
+// Kustomization name or source address sends no request, ever, and repeats
+// of the refused lookup keep returning the same sentinel to their own call
+// sites (issue #395 must not weaken issues #308, #318, #327).
+func TestFlushReadsNeverSendRefusedFluxLookups(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	if _, _, err := k.fluxKustomization(ctx, "flux-system", "bad..kuz"); !errors.Is(err, errKustomizationNameRefused) {
+		t.Errorf("refused kustomization name: err = %v, want errKustomizationNameRefused", err)
+	}
+	if _, _, err := k.fluxKustomization(ctx, "flux-system", "bad..kuz"); !errors.Is(err, errKustomizationNameRefused) {
+		t.Errorf("repeat refused kustomization name: err = %v, want errKustomizationNameRefused", err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "bad..ns", "", "GitRepository", "config"); !errors.Is(err, errFluxSourceNamespaceRefused) {
+		t.Errorf("refused source namespace: err = %v, want errFluxSourceNamespaceRefused", err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "bad..ns", "", "GitRepository", "config"); !errors.Is(err, errFluxSourceNamespaceRefused) {
+		t.Errorf("repeat refused source namespace: err = %v, want errFluxSourceNamespaceRefused", err)
+	}
+	pods := []podRef{{
+		Name:      "p",
+		Namespace: "ns",
+		Annotations: map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "bad..kuz",
+			"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+		},
+	}}
+	if paths, refusals := k.resolveRepoPaths(ctx, pods, &Config{}); len(paths) != 0 || len(refusals) != 0 {
+		t.Errorf("refused owner: paths %#v refusals %#v, want none of either", paths, refusals)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("refused lookups sent %d requests, want 0", got)
+	}
+}
