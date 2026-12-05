@@ -3395,7 +3395,7 @@ func TestFlushMemoKeysSourceReadsByPathSegment(t *testing.T) {
 // The memo hands every caller in the flush the outcome of one read, so each
 // caller must receive its own copy of the spec's slices: writing through one
 // caller's result may not rewrite the memo the next group reads
-// (issue #395 review).
+// (issue #395).
 func TestFlushKustomizationMemoHandsFreshSlices(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3426,6 +3426,66 @@ func TestFlushKustomizationMemoHandsFreshSlices(t *testing.T) {
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("Kustomization read %d times, want 1 per flush", got)
+	}
+}
+
+// A failed read is cached as a bare failure. A decode error can leave the
+// decoded object half-filled, and callers pair the error with the zero
+// values the fresh read returns, so a cache hit must not hand out residue
+// that only the failed attempt ever saw (issue #395).
+func TestFlushMemoCachesFailedReadsAsBareFailures(t *testing.T) {
+	var kuzHits, srcHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/web":
+			kuzHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","components":["apps/base"]},"status":{"lastAppliedRevision":123}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			srcHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://git.example.com/repo","url":[]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	spec, revision, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err == nil {
+		t.Fatalf("Kustomization with a failing status field returned no error")
+	}
+	if spec.Path != "" || len(spec.Components) != 0 || revision != "" {
+		t.Errorf("fresh failed read leaked decoded values: path %q components %v revision %q", spec.Path, spec.Components, revision)
+	}
+	spec, revision, err = k.fluxKustomization(ctx, "flux-system", "web")
+	if err == nil {
+		t.Fatalf("cached failed Kustomization read returned no error")
+	}
+	if spec.Path != "" || len(spec.Components) != 0 || revision != "" {
+		t.Errorf("cached failed read handed out decoded residue: path %q components %v revision %q", spec.Path, spec.Components, revision)
+	}
+	if got := kuzHits.Load(); got != 1 {
+		t.Errorf("Kustomization read %d times, want the failure cached per flush", got)
+	}
+
+	url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config")
+	if err == nil {
+		t.Fatalf("source with a failing url field returned no error")
+	}
+	if url != "" {
+		t.Errorf("fresh failed source read leaked a decoded url %q", url)
+	}
+	url, err = k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config")
+	if err == nil {
+		t.Fatalf("cached failed source read returned no error")
+	}
+	if url != "" {
+		t.Errorf("cached failed source read handed out a decoded residue url %q", url)
+	}
+	if got := srcHits.Load(); got != 1 {
+		t.Errorf("source read %d times, want the failure cached per flush", got)
 	}
 }
 

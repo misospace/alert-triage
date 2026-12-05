@@ -602,7 +602,7 @@ type kustomizationSpec struct {
 }
 
 // clone detaches the spec's slices from any copy of it, so the flush memo
-// and its callers never share a backing array (issue #395 review).
+// and its callers never share a backing array (issue #395).
 func (s kustomizationSpec) clone() kustomizationSpec {
 	s.Components = slices.Clone(s.Components)
 	s.DependsOn = slices.Clone(s.DependsOn)
@@ -682,7 +682,14 @@ func (k *kube) fluxKustomization(ctx context.Context, ns, name string) (kustomiz
 	}
 	err := k.get(ctx, "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/"+ns+"/kustomizations/"+name, &kuz)
 	if k.flush != nil {
-		k.flush.kuz[key] = kustomizationResult{spec: kuz.Spec, revision: kuz.Status.LastAppliedRevision, err: err}
+		// A failed read is cached bare: a decode error can leave kuz
+		// half-filled, and a cache hit must hand out the same zero values
+		// the fresh read returns alongside its error.
+		if err != nil {
+			k.flush.kuz[key] = kustomizationResult{err: err}
+		} else {
+			k.flush.kuz[key] = kustomizationResult{spec: kuz.Spec, revision: kuz.Status.LastAppliedRevision}
+		}
 	}
 	if err != nil {
 		return kustomizationSpec{}, "", err
@@ -911,7 +918,14 @@ func (k *kube) fluxSourceURL(ctx context.Context, ns, group, srcKind, srcName st
 	p := "/apis/" + group + "/" + fluxSourceGroupVersion(group) + "/namespaces/" + ns + "/" + plural + "/" + srcName
 	err := k.get(ctx, p, &src)
 	if k.flush != nil {
-		k.flush.src[key] = fluxSourceResult{url: src.Spec.URL, err: err}
+		// Bare-failure caching as for the Kustomization memo: a hit on a
+		// failed read returns the zero URL the fresh read returned, not
+		// residue from a partially decoded body.
+		if err != nil {
+			k.flush.src[key] = fluxSourceResult{err: err}
+		} else {
+			k.flush.src[key] = fluxSourceResult{url: src.Spec.URL}
+		}
 	}
 	if err != nil {
 		return "", err
