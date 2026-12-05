@@ -3340,6 +3340,58 @@ func TestFlushReadsShareFluxObjectsAcrossGroups(t *testing.T) {
 	}
 }
 
+// The flush memo must key source reads on the plural segment the path is
+// built from: spellings of one kind whose plurals are equal ("Bucket",
+// "bucket", "BUCKET") are one object and cost one GET, while spellings
+// pluralLower sends to different segments ("GitRepository",
+// "gitrepository") keep separate lookups in both directions.
+func TestFlushMemoKeysSourceReadsByPathSegment(t *testing.T) {
+	var bucketHits, gitHits, otherHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/buckets/charts":
+			bucketHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://charts.example.com/oci"}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			gitHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://git.example.com/repo"}}`)
+		default:
+			otherHits.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	for _, kind := range []string{"Bucket", "bucket", "BUCKET"} {
+		url, err := k.fluxSourceURL(ctx, "sources", "", kind, "charts")
+		if err != nil || url != "https://charts.example.com/oci" {
+			t.Errorf("kind %q: url %q, err %v", kind, url, err)
+		}
+	}
+	if got := bucketHits.Load(); got != 1 {
+		t.Errorf("bucket kind spellings sent %d requests, want 1", got)
+	}
+
+	if url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config"); err != nil || url != "https://git.example.com/repo" {
+		t.Errorf("GitRepository: url %q, err %v", url, err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "sources", "", "gitrepository", "config"); err == nil {
+		t.Errorf("gitrepository must keep its own lookup, not inherit GitRepository's result")
+	}
+	if url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config"); err != nil || url != "https://git.example.com/repo" {
+		t.Errorf("repeated GitRepository through the failed lowercase memo entry: url %q, err %v", url, err)
+	}
+	if got := gitHits.Load(); got != 1 {
+		t.Errorf("GitRepository read %d times, want 1", got)
+	}
+	if got := otherHits.Load(); got != 1 {
+		t.Errorf("gitrepository sent %d requests, want its own failure cached", got)
+	}
+}
+
 // Memoization must not move the segment checks behind the cache: a refused
 // Kustomization name or source address sends no request, ever, and repeats
 // of the refused lookup keep returning the same sentinel to their own call

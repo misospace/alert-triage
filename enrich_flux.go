@@ -792,12 +792,15 @@ var (
 var errFluxPathUnresolved = errors.New("flux kustomization does not resolve to a repo path")
 
 // fluxSourceKey addresses one Flux source-object read in the flush memo.
-// The group and kind are the post-default values that determine the path —
-// a sourceRef that names no group and no kind and one that names
-// source.toolkit.fluxcd.io GitRepository address the same object and must
-// share one read — and every component is validated as one path segment
-// before a read is built, so no component can carry the separator and
-// collide with another object.
+// Its components are the values the request path is built from: the
+// defaulted group, and the kind as the plural segment actually sent, so two
+// spellings whose plurals are equal ("Bucket", "bucket") address one object
+// and share one read, while two whose plurals differ ("GitRepository",
+// "gitrepository") keep separate lookups. A sourceRef that names no group
+// and no kind and one that names source.toolkit.fluxcd.io GitRepository
+// address the same object and must share one read. Every component is
+// validated as one path segment before a read is built, so no component can
+// carry the separator and collide with another object.
 type fluxSourceKey struct{ ns, group, kind, name string }
 
 // fluxSourceResult is one source-object read's outcome, failure included: a
@@ -842,8 +845,8 @@ type fluxSourceResult struct {
 // absent group or kind is not an absence at all but Flux's own default,
 // applied before the checks, so the check judges the value actually sent.
 // The attempted read, failure included, is memoized on the flush copy keyed
-// on those defaulted values, so groups sharing a source cost one GET (issue
-// #395).
+// on the components of the request path they produce, so groups sharing a
+// source cost one GET (issue #395).
 func (k *kube) fluxSourceURL(ctx context.Context, ns, group, srcKind, srcName string) (string, error) {
 	if group == "" {
 		group = fluxSourceGroupDefault
@@ -884,7 +887,7 @@ func (k *kube) fluxSourceURL(ctx context.Context, ns, group, srcKind, srcName st
 		return "", errors.New("flux source name is not a valid path segment")
 	}
 	plural := pluralLower(srcKind)
-	key := fluxSourceKey{ns: ns, group: group, kind: srcKind, name: srcName}
+	key := fluxSourceKey{ns: ns, group: group, kind: plural, name: srcName}
 	if k.flush != nil {
 		if r, ok := k.flush.src[key]; ok {
 			return r.url, r.err
