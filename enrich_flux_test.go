@@ -3257,3 +3257,276 @@ func TestEnrichReportsRefusedFluxSourceRef(t *testing.T) {
 		t.Errorf("expected the topology echo of the refused namespace inside the untrusted fence:\n%s", evidence)
 	}
 }
+
+// A rollout spreads one app's pods over several groups, and each group's
+// GitOps walks — repo paths, Kustomization topology, commit relevance — read
+// the Kustomization they resolved to plus its source object: N groups cost
+// 2N GETs per flush for two objects. The flush memo reads each object once
+// per flush, failures included, and every group still sees the evidence and
+// the degradation it saw before memoization (issue #395).
+func TestFlushReadsShareFluxObjectsAcrossGroups(t *testing.T) {
+	var webKuzHits, srcHits, ghostKuzHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/web":
+			webKuzHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","sourceRef":{"kind":"GitRepository","name":"config","namespace":"sources"}},"status":{"lastAppliedRevision":"main@sha1:0123456789abcdef0123456789abcdef01234567"}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			srcHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://github.com/example/web-src"}}`)
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/ghost":
+			ghostKuzHits.Add(1)
+			http.NotFound(w, r)
+		case "/api/v1/namespaces/apps/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"web-0","namespace":"apps","annotations":{"kustomize.toolkit.fluxcd.io/name":"web","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/batch/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"web-1","namespace":"batch","annotations":{"kustomize.toolkit.fluxcd.io/name":"web","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/jobs/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"g-0","namespace":"jobs","annotations":{"kustomize.toolkit.fluxcd.io/name":"ghost","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		case "/api/v1/namespaces/cron/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"g-1","namespace":"cron","annotations":{"kustomize.toolkit.fluxcd.io/name":"ghost","kustomize.toolkit.fluxcd.io/namespace":"flux-system"}},"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	gh := &gitHubClient{token: "t", repo: "owner/repo", hc: &http.Client{}, apiURL: "http://unused.invalid"}
+
+	group := func(ns, pod string) Group {
+		return Group{
+			Namespaces: []string{ns},
+			Alerts: []Alert{{Fingerprint: "fp-" + ns, Labels: map[string]string{
+				"alertname": "KubePodNotReady", "namespace": ns, "pod": pod,
+			}}},
+		}
+	}
+
+	eA := k.Enrich(context.Background(), group("apps", "web-0"), time.Hour, &Config{}, gh)
+	eB := k.Enrich(context.Background(), group("batch", "web-1"), time.Hour, &Config{}, gh)
+	eC := k.Enrich(context.Background(), group("jobs", "g-0"), time.Hour, &Config{}, gh)
+	eD := k.Enrich(context.Background(), group("cron", "g-1"), time.Hour, &Config{}, gh)
+
+	if got := webKuzHits.Load(); got != 1 {
+		t.Errorf("shared Kustomization read %d times, want 1 per flush", got)
+	}
+	if got := srcHits.Load(); got != 1 {
+		t.Errorf("shared GitRepository read %d times, want 1 per flush", got)
+	}
+	if got := ghostKuzHits.Load(); got != 1 {
+		t.Errorf("missing Kustomization read %d times, want the failure cached per flush", got)
+	}
+	for i, e := range []Enrichment{eA, eB} {
+		if len(e.RepoPaths) != 1 || e.RepoPaths[0] != "https://github.com/example/web-src/apps/web" {
+			t.Errorf("group %d RepoPaths = %#v, want the shared repo path", i, e.RepoPaths)
+		}
+		if len(e.KustomizationTopology) != 1 {
+			t.Errorf("group %d lost the topology record through the memo: %#v", i, e.KustomizationTopology)
+		}
+		if len(e.CommitRelevance) != 1 {
+			t.Errorf("group %d lost commit relevance through the memo: %#v", i, e.CommitRelevance)
+		}
+	}
+	// A cached failure keeps the absence: no path, no record, and the
+	// relevance still states at its own site why the Kustomization failed.
+	for i, e := range []Enrichment{eC, eD} {
+		if len(e.RepoPaths) != 0 || len(e.KustomizationTopology) != 0 {
+			t.Errorf("group %d: a missing Kustomization must stay absent, got paths %#v topology %#v", i, e.RepoPaths, e.KustomizationTopology)
+		}
+		if len(e.CommitRelevance) != 1 || !strings.HasPrefix(e.CommitRelevance[0].Reason, "Flux Kustomization not found:") {
+			t.Errorf("group %d: cached failure lost its reason: %#v", i, e.CommitRelevance)
+		}
+	}
+}
+
+// The flush memo must key source reads on the plural segment the path is
+// built from: spellings of one kind whose plurals are equal ("Bucket",
+// "bucket", "BUCKET") are one object and cost one GET, while spellings
+// pluralLower sends to different segments ("GitRepository",
+// "gitrepository") keep separate lookups in both directions.
+func TestFlushMemoKeysSourceReadsByPathSegment(t *testing.T) {
+	var bucketHits, gitHits, otherHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/buckets/charts":
+			bucketHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://charts.example.com/oci"}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			gitHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://git.example.com/repo"}}`)
+		default:
+			otherHits.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	for _, kind := range []string{"Bucket", "bucket", "BUCKET"} {
+		url, err := k.fluxSourceURL(ctx, "sources", "", kind, "charts")
+		if err != nil || url != "https://charts.example.com/oci" {
+			t.Errorf("kind %q: url %q, err %v", kind, url, err)
+		}
+	}
+	if got := bucketHits.Load(); got != 1 {
+		t.Errorf("bucket kind spellings sent %d requests, want 1", got)
+	}
+
+	if url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config"); err != nil || url != "https://git.example.com/repo" {
+		t.Errorf("GitRepository: url %q, err %v", url, err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "sources", "", "gitrepository", "config"); err == nil {
+		t.Errorf("gitrepository must keep its own lookup, not inherit GitRepository's result")
+	}
+	if url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config"); err != nil || url != "https://git.example.com/repo" {
+		t.Errorf("repeated GitRepository through the failed lowercase memo entry: url %q, err %v", url, err)
+	}
+	if got := gitHits.Load(); got != 1 {
+		t.Errorf("GitRepository read %d times, want 1", got)
+	}
+	if got := otherHits.Load(); got != 1 {
+		t.Errorf("gitrepository sent %d requests, want its own failure cached", got)
+	}
+}
+
+// The memo hands every caller in the flush the outcome of one read, so each
+// caller must receive its own copy of the spec's slices: writing through one
+// caller's result may not rewrite the memo the next group reads
+// (issue #395).
+func TestFlushKustomizationMemoHandsFreshSlices(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","components":["apps/base","apps/web/overlay"],"dependsOn":[{"name":"base","namespace":"flux-system"}]},"status":{"lastAppliedRevision":"main@sha1:0123456789abcdef0123456789abcdef01234567"}}`)
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	first, _, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	first.Components[0] = "tampered"
+	first.DependsOn[0].Name = "tampered"
+
+	second, _, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if got := second.Components; len(got) != 2 || got[0] != "apps/base" || got[1] != "apps/web/overlay" {
+		t.Errorf("components through the memo = %v, want the read values", got)
+	}
+	if got := second.DependsOn; len(got) != 1 || got[0].Name != "base" || got[0].Namespace != "flux-system" {
+		t.Errorf("dependsOn through the memo = %v, want the read values", got)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Kustomization read %d times, want 1 per flush", got)
+	}
+}
+
+// A failed read is cached as a bare failure. A decode error can leave the
+// decoded object half-filled, and callers pair the error with the zero
+// values the fresh read returns, so a cache hit must not hand out residue
+// that only the failed attempt ever saw (issue #395).
+func TestFlushMemoCachesFailedReadsAsBareFailures(t *testing.T) {
+	var kuzHits, srcHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/web":
+			kuzHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"path":"apps/web","components":["apps/base"]},"status":{"lastAppliedRevision":123}}`)
+		case "/apis/source.toolkit.fluxcd.io/v1/namespaces/sources/gitrepositories/config":
+			srcHits.Add(1)
+			_, _ = io.WriteString(w, `{"spec":{"url":"https://git.example.com/repo","url":[]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	spec, revision, err := k.fluxKustomization(ctx, "flux-system", "web")
+	if err == nil {
+		t.Fatalf("Kustomization with a failing status field returned no error")
+	}
+	if spec.Path != "" || len(spec.Components) != 0 || revision != "" {
+		t.Errorf("fresh failed read leaked decoded values: path %q components %v revision %q", spec.Path, spec.Components, revision)
+	}
+	spec, revision, err = k.fluxKustomization(ctx, "flux-system", "web")
+	if err == nil {
+		t.Fatalf("cached failed Kustomization read returned no error")
+	}
+	if spec.Path != "" || len(spec.Components) != 0 || revision != "" {
+		t.Errorf("cached failed read handed out decoded residue: path %q components %v revision %q", spec.Path, spec.Components, revision)
+	}
+	if got := kuzHits.Load(); got != 1 {
+		t.Errorf("Kustomization read %d times, want the failure cached per flush", got)
+	}
+
+	url, err := k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config")
+	if err == nil {
+		t.Fatalf("source with a failing url field returned no error")
+	}
+	if url != "" {
+		t.Errorf("fresh failed source read leaked a decoded url %q", url)
+	}
+	url, err = k.fluxSourceURL(ctx, "sources", "", "GitRepository", "config")
+	if err == nil {
+		t.Fatalf("cached failed source read returned no error")
+	}
+	if url != "" {
+		t.Errorf("cached failed source read handed out a decoded residue url %q", url)
+	}
+	if got := srcHits.Load(); got != 1 {
+		t.Errorf("source read %d times, want the failure cached per flush", got)
+	}
+}
+
+// Memoization must not move the segment checks behind the cache: a refused
+// Kustomization name or source address sends no request, ever, and repeats
+// of the refused lookup keep returning the same sentinel to their own call
+// sites (issue #395 must not weaken issues #308, #318, #327).
+func TestFlushReadsNeverSendRefusedFluxLookups(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	if _, _, err := k.fluxKustomization(ctx, "flux-system", "bad..kuz"); !errors.Is(err, errKustomizationNameRefused) {
+		t.Errorf("refused kustomization name: err = %v, want errKustomizationNameRefused", err)
+	}
+	if _, _, err := k.fluxKustomization(ctx, "flux-system", "bad..kuz"); !errors.Is(err, errKustomizationNameRefused) {
+		t.Errorf("repeat refused kustomization name: err = %v, want errKustomizationNameRefused", err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "bad..ns", "", "GitRepository", "config"); !errors.Is(err, errFluxSourceNamespaceRefused) {
+		t.Errorf("refused source namespace: err = %v, want errFluxSourceNamespaceRefused", err)
+	}
+	if _, err := k.fluxSourceURL(ctx, "bad..ns", "", "GitRepository", "config"); !errors.Is(err, errFluxSourceNamespaceRefused) {
+		t.Errorf("repeat refused source namespace: err = %v, want errFluxSourceNamespaceRefused", err)
+	}
+	pods := []podRef{{
+		Name:      "p",
+		Namespace: "ns",
+		Annotations: map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "bad..kuz",
+			"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+		},
+	}}
+	if paths, refusals := k.resolveRepoPaths(ctx, pods, &Config{}); len(paths) != 0 || len(refusals) != 0 {
+		t.Errorf("refused owner: paths %#v refusals %#v, want none of either", paths, refusals)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("refused lookups sent %d requests, want 0", got)
+	}
+}
