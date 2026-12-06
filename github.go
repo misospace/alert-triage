@@ -795,7 +795,6 @@ type CommitRelevance struct {
 	State          string   // touches | does_not_touch | unknown
 	RepoURL        string   // e.g. https://github.com/owner/repo
 	Revision       string   // the full Flux revision string the lookup tried
-	SHA            string   // the bare SHA the API was queried with
 	WorkloadPath   string   // repository-relative workload path that was checked
 	ComponentPaths []string // repository-relative component paths (issue #134)
 	MatchingPaths  []string // subset of changed files that matched
@@ -1318,7 +1317,6 @@ func classifyCommit(ctx context.Context, gh *gitHubClient, repoURL, revision, wo
 	}
 	out.WorkloadPath = cleanRepoPath(workloadPath)
 	out.ComponentPaths = append([]string(nil), resolved...)
-	out.SHA = sha
 	files, message, err := gh.fetchCommitDetail(ctx, ownerRepo, sha)
 	if err != nil {
 		out.Reason = truncate(err.Error(), 200)

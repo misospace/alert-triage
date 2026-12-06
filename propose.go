@@ -147,9 +147,9 @@ func oomContainer(alerts []Alert) (name string, conflict bool) {
 	return name, false
 }
 
-// memoryTarget pins the parent block that owns the memory scalar.
+// memoryTarget pins the memory scalar to rewrite and the container it belongs
+// to.
 type memoryTarget struct {
-	parent    *yaml.Node // the limits/requests mapping node
 	child     *yaml.Node // the memory scalar node we will rewrite
 	container string
 }
@@ -402,7 +402,7 @@ func locateMemoryTarget(doc *yaml.Node, container string) *memoryTarget {
 		if mem == nil || mem.Kind != yaml.ScalarNode {
 			continue
 		}
-		return &memoryTarget{parent: block, child: mem, container: scalarOf(c, "name")}
+		return &memoryTarget{child: mem, container: scalarOf(c, "name")}
 	}
 	return nil
 }
