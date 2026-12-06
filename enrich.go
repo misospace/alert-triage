@@ -612,11 +612,6 @@ type Enrichment struct {
 	// FluxInspected records whether both Flux lists were successfully read in
 	// every inspected scope. An absent/failed read is not a quiet window (#300).
 	FluxInspected bool
-	// RecentRestarts flags pods whose containers restarted inside the alert
-	// window. A restart that left the current container healthy is still
-	// evidence the alert is about, so it is surfaced as its own finding rather
-	// than only mentioned inside UnhealthyPods.
-	RecentRestarts []string
 	// SubjectPods is the subset of UnhealthyPods that belongs to a resolved
 	// alert subject: a pod an alert named, or a pod owned by a Job an alert
 	// named. Only this subset is guaranteed subject-scoped, so only it may be
@@ -632,7 +627,8 @@ type Enrichment struct {
 	// was healthy; the renderer must say so rather than emit a health negative
 	// scoped to a subject it never saw (issue #136 review).
 	SubjectPodObserved bool
-	// SubjectRestarts and ContextRestarts split RecentRestarts the same way.
+	// SubjectRestarts and ContextRestarts split the restart lines the same
+	// way: only a resolved subject's restarts are direct evidence.
 	SubjectRestarts []string
 	ContextRestarts []string
 	// SubjectContainerDiagnostics and ContextContainerDiagnostics split
@@ -1161,7 +1157,6 @@ func (k *kube) Enrich(ctx context.Context, g Group, window time.Duration, cfg *C
 		type scoredPod struct {
 			desc      string
 			score     int // higher = worse health
-			restart   int // restart count, surfaced as a finding on its own
 			key       string
 			container string
 			mode      string // log stream to fetch: "current", "previous", or "" to skip
@@ -1218,7 +1213,6 @@ func (k *kube) Enrich(ctx context.Context, g Group, window time.Duration, cfg *C
 				cs := &p.Status.ContainerStatuses[i]
 				if recentlyRestarted(*cs, since) {
 					line := fmt.Sprintf("%s container %s restarted %d time(s) since %s", key, cs.Name, cs.RestartCount, since.Format(time.RFC3339))
-					e.RecentRestarts = append(e.RecentRestarts, line)
 					if isSubject {
 						e.SubjectRestarts = append(e.SubjectRestarts, line)
 					} else {
@@ -1239,7 +1233,7 @@ func (k *kube) Enrich(ctx context.Context, g Group, window time.Duration, cfg *C
 			if cs.RestartCount > 0 {
 				desc += fmt.Sprintf(" restarts=%d", cs.RestartCount)
 			}
-			unhealthy = append(unhealthy, scoredPod{desc: desc, score: podHealthScore(p.Status.Phase, reason, cs.Ready, cs.RestartCount), restart: cs.RestartCount, key: key, container: cs.Name, mode: mode})
+			unhealthy = append(unhealthy, scoredPod{desc: desc, score: podHealthScore(p.Status.Phase, reason, cs.Ready, cs.RestartCount), key: key, container: cs.Name, mode: mode})
 			if d := containerReadingLine(key, *cs); d != "" {
 				e.ContainerDiagnostics = append(e.ContainerDiagnostics, d)
 				if isSubject {
@@ -1363,7 +1357,6 @@ func (k *kube) Enrich(ctx context.Context, g Group, window time.Duration, cfg *C
 	e.UnhealthyPods = capList(e.UnhealthyPods, 8)
 	e.SubjectPods = capList(e.SubjectPods, 8)
 	e.ContextPods = capList(e.ContextPods, 8)
-	e.RecentRestarts = capList(dedupe(e.RecentRestarts), 6)
 	e.SubjectRestarts = capList(dedupe(e.SubjectRestarts), 6)
 	e.ContextRestarts = capList(dedupe(e.ContextRestarts), 6)
 	e.ContainerDiagnostics = capList(dedupe(e.ContainerDiagnostics), 8)
