@@ -430,6 +430,23 @@ func TestCapLogBody(t *testing.T) {
 			t.Errorf("secret survived truncation: %q", got[:60])
 		}
 	})
+
+	t.Run("redaction growth stays inside the cap", func(t *testing.T) {
+		// Quoted-JSON secrets keep their key, so [REDACTED] lengthens
+		// every match; cutting before redaction could push past the cap.
+		line := "\"password\":\"a\"\n"
+		body := strings.Repeat(line, 3*podLogByteCap/len(line)+1)
+		got := capLogBody([]byte(body), true)
+		if len(got) > podLogByteCap {
+			t.Errorf("redaction pushed the truncated body to %d bytes, cap %d", len(got), podLogByteCap)
+		}
+		if !strings.HasSuffix(got, marker) {
+			t.Errorf("truncated body lacks the marker: %q", got[len(got)-60:])
+		}
+		if strings.Contains(got, `"password":"a"`) {
+			t.Errorf("secret value survived redaction: %q", got[:60])
+		}
+	})
 }
 
 func TestFetchPodLogs_truncatedMarker(t *testing.T) {

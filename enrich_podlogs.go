@@ -85,20 +85,24 @@ func readCapped(r io.Reader, n int) ([]byte, bool, error) {
 }
 
 // capLogBody redacts b and, when the read hit podLogByteCap (more, which the
-// reader derives and this trusts), cuts it so that a truncation marker still
-// fits inside the cap. The cut prefers a line break costing at most half the
-// budget — a half line would otherwise end a tail that reads as complete
-// lines — and otherwise a UTF-8 rune boundary, so the result always decodes.
+// reader derives and this trusts), cuts the redacted bytes so that a
+// truncation marker still fits inside the cap. The cut prefers a line break
+// costing at most half the budget — a half line would otherwise end a tail
+// that reads as complete lines — and otherwise a UTF-8 rune boundary, so the
+// result always decodes.
 func capLogBody(b []byte, more bool) string {
 	if !more {
 		return stripSecrets(strings.TrimSpace(string(b)))
 	}
+	// Redact before cutting: [REDACTED] can lengthen short secrets past
+	// the budget the marker reserves.
+	b = []byte(stripSecrets(string(b)))
 	window := min(len(b), podLogByteCap-len(logTruncationMarker))
 	keep := window
 	if nl := bytes.LastIndexByte(b[:window], '\n'); nl >= window/2 {
 		keep = nl
 	}
-	body := stripSecrets(strings.TrimSpace(string(trimPartialRune(b[:keep]))))
+	body := strings.TrimSpace(string(trimPartialRune(b[:keep])))
 	return body + logTruncationMarker
 }
 
