@@ -41,7 +41,8 @@ go_ver="$(sed -nE 's|^FROM[[:space:]]+docker[.]io/library/golang:([0-9]+[.][0-9]
 grep -q "go$go_ver" THIRD-PARTY-LICENSES ||
   fail "THIRD-PARTY-LICENSES does not cite the Go version the image builds with (go$go_ver)"
 
-# A new direct dependency (AGENTS.md allows only yaml.v3) makes the inventory stale.
+# AGENTS.md allows only yaml.v3. Any new require entry, direct or "// indirect",
+# means the shipped dependency set changed and the inventory is stale.
 deps="$(awk '
   /^require[[:space:]]+\($/ { inblock = 1; next }
   /^\)/ { inblock = 0; next }
@@ -49,7 +50,7 @@ deps="$(awk '
   $1 == "require" && $2 != "" && $2 != "(" { print $2 }
 ' go.mod | sort -u)"
 [ "$deps" = "gopkg.in/yaml.v3" ] ||
-  fail "direct dependencies are no longer exactly yaml.v3; update THIRD-PARTY-LICENSES and NOTICE (found: ${deps:-none})"
+  fail "go.mod no longer requires exactly yaml.v3 (direct or indirect); update THIRD-PARTY-LICENSES and NOTICE (found: ${deps:-none})"
 
 # The image must carry the notices and label itself.
 grep -q 'org.opencontainers.image.licenses="AGPL-3.0-only"' Dockerfile ||
@@ -69,6 +70,8 @@ grep -q 'git archive' "$release" ||
   fail "release workflow does not attach a revision-pinned source archive"
 grep -q 'gh release upload' "$release" ||
   fail "release workflow does not upload the source archive to the existing release"
+grep -q 'imagetools inspect' "$release" ||
+  fail "release workflow never verifies the published multi-arch manifest"
 
 grep -q 'AGPL-3.0-only' README.md || fail "README does not state the project license"
 grep -q 'docs/licensing.md' README.md || fail "README does not link docs/licensing.md"

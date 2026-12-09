@@ -59,3 +59,18 @@ jobs:
           done
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes "$archive"
+      - name: Verify the published manifest
+        run: |
+          set -euo pipefail
+          image="ghcr.io/misospace/alert-triage:${{ steps.v.outputs.version }}"
+          index="$(docker buildx imagetools inspect --raw "$image")"
+          entries="$(sed 's/},{/}\n{/g' <<<"$index")"
+          for arch in amd64 arm64; do
+            entry="$(grep -E "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$entries" | head -n1)"
+            [ -n "$entry" ] || { echo "::error::$image does not publish a linux/$arch platform"; exit 1; }
+            digest="$(sed -nE 's/.*"digest":"(sha256:[0-9a-f]+)".*/\1/p' <<<"$entry")"
+            [ -n "$digest" ] || { echo "::error::no digest found for the linux/$arch manifest entry"; exit 1; }
+            config="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}')"
+            grep -q '"org.opencontainers.image.revision":"${{ github.sha }}"' <<<"$config" || { echo "::error::the published linux/$arch config does not label the released revision"; exit 1; }
+            grep -q '"org.opencontainers.image.licenses":"AGPL-3.0-only"' <<<"$config" || { echo "::error::the published linux/$arch config does not label AGPL-3.0-only"; exit 1; }
+          done

@@ -65,3 +65,13 @@ jobs:
             grep -q '"org.opencontainers.image.source":"https://github.com/misospace/alert-triage"' <<<"$labels" || { echo "::error::linux/$arch image is missing the source label"; exit 1; }
             grep -q "\"org.opencontainers.image.revision\":\"$GITHUB_SHA\"" <<<"$labels" || { echo "::error::linux/$arch image does not label the exact revision it was built from"; exit 1; }
           done
+      - name: Verify the multi-platform manifest index
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=0.0.0-ci --build-arg REVISION="$GITHUB_SHA" \
+            --output type=oci,dest=/tmp/multi.tar .
+          index="$(tar -xOf /tmp/multi.tar index.json)"
+          for arch in amd64 arm64; do
+            grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$index" || { echo "::error::the multi-platform build publishes no linux/$arch platform"; exit 1; }
+          done
