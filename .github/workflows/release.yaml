@@ -34,17 +34,45 @@ jobs:
           set -euo pipefail
           docker buildx build --platform linux/amd64,linux/arm64 \
             --build-arg VERSION=${{ steps.v.outputs.version }} \
-            --build-arg REVISION=${{ github.sha }} \
+            --build-arg REVISION="$GITHUB_SHA" \
             --output type=oci,dest=/tmp/release-multi.tar .
           index="$(tar -xOf /tmp/release-multi.tar index.json)"
           # index.json references the manifest list; platform descriptors live inside that blob.
-          list_digest="$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$index" | head -n1)"
+          list_digest="$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$index" | head -n1 || true)"
           [ -n "$list_digest" ] || { echo "::error::no manifest-list digest in the OCI layout index"; exit 1; }
           list="$(tar -xOf /tmp/release-multi.tar "blobs/${list_digest%%:*}/${list_digest#sha256:}")"
+          entries="$(sed 's/},{/}\n{/g' <<<"$list")"
           for arch in amd64 arm64; do
-            grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$list" || { echo "::error::the release build publishes no linux/$arch platform"; exit 1; }
+            entry="$(grep -E "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$entries" | head -n1 || true)"
+            [ -n "$entry" ] || { echo "::error::the release build publishes no linux/$arch platform"; exit 1; }
+            manifest="$(sed -nE 's/.*"digest":"(sha256:[0-9a-f]{64})".*/\1/p' <<<"$entry" | head -n1)"
+            [ -n "$manifest" ] || { echo "::error::no manifest digest for the linux/$arch platform"; exit 1; }
+            # Image manifests list the config descriptor before any layer, so the first digest is the config.
+            manifest_json="$(tar -xOf /tmp/release-multi.tar "blobs/${manifest%%:*}/${manifest#sha256:}")"
+            config_digest="$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$manifest_json" | head -n1 || true)"
+            [ -n "$config_digest" ] || { echo "::error::no config digest in the linux/$arch manifest"; exit 1; }
+            config="$(tar -xOf /tmp/release-multi.tar "blobs/${config_digest%%:*}/${config_digest#sha256:}")"
+            grep -q '"org.opencontainers.image.revision":"'"$GITHUB_SHA"'"' <<<"$config" || { echo "::error::the linux/$arch config does not label the released revision"; exit 1; }
+            grep -q '"org.opencontainers.image.licenses":"AGPL-3.0-only"' <<<"$config" || { echo "::error::the linux/$arch config does not label AGPL-3.0-only"; exit 1; }
           done
           rm -f /tmp/release-multi.tar
+      - name: Deliver corresponding source before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Attaching before any push means a later failed check cannot distribute an image without its pinned source.
+          archive="$RUNNER_TEMP/alert-triage-$GITHUB_REF_NAME-source.tar.gz"
+          # Release-please creates the release alongside the tag push; wait for it so the
+          # archive attaches to it instead of failing a create on an existing release.
+          for _ in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$archive"
+              exit 0
+            fi
+            sleep 10
+          done
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes "$archive"
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -60,13 +88,14 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/misospace/alert-triage
       - name: Verify the published manifest
+        # Confirms the registry serves the verified build; the source archive is already attached.
         run: |
           set -euo pipefail
           image="ghcr.io/misospace/alert-triage:${{ steps.v.outputs.version }}"
           index="$(docker buildx imagetools inspect --raw "$image")"
           entries="$(sed 's/},{/}\n{/g' <<<"$index")"
           for arch in amd64 arm64; do
-            entry="$(grep -E "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$entries" | head -n1)"
+            entry="$(grep -E "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$entries" | head -n1 || true)"
             [ -n "$entry" ] || { echo "::error::$image does not publish a linux/$arch platform"; exit 1; }
             digest="$(sed -nE 's/.*"digest":"(sha256:[0-9a-f]+)".*/\1/p' <<<"$entry")"
             [ -n "$digest" ] || { echo "::error::no digest found for the linux/$arch manifest entry"; exit 1; }
@@ -74,19 +103,3 @@ jobs:
             grep -q '"org.opencontainers.image.revision":"${{ github.sha }}"' <<<"$config" || { echo "::error::the published linux/$arch config does not label the released revision"; exit 1; }
             grep -q '"org.opencontainers.image.licenses":"AGPL-3.0-only"' <<<"$config" || { echo "::error::the published linux/$arch config does not label AGPL-3.0-only"; exit 1; }
           done
-      - name: GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          archive="$RUNNER_TEMP/alert-triage-$GITHUB_REF_NAME-source.tar.gz"
-          # Release-please creates the release alongside the tag push; wait for it so the
-          # archive attaches to it instead of failing a create on an existing release.
-          for _ in 1 2 3 4 5 6; do
-            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$archive"
-              exit 0
-            fi
-            sleep 10
-          done
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes "$archive"
