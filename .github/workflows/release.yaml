@@ -47,6 +47,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          archive="alert-triage-$GITHUB_REF_NAME-source.tar.gz"
+          # Release-please creates the release alongside the tag push; wait for it so the
+          # archive attaches to it instead of failing a create on an existing release.
+          for _ in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$archive"
+              exit 0
+            fi
+            sleep 10
+          done
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes \
-            "alert-triage-$GITHUB_REF_NAME-source.tar.gz"
+            --title "$GITHUB_REF_NAME" --generate-notes "$archive"

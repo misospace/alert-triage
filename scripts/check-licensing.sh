@@ -67,6 +67,8 @@ grep -q 'REVISION=' "$release" ||
   fail "release workflow does not pass the image revision"
 grep -q 'git archive' "$release" ||
   fail "release workflow does not attach a revision-pinned source archive"
+grep -q 'gh release upload' "$release" ||
+  fail "release workflow does not upload the source archive to the existing release"
 
 grep -q 'AGPL-3.0-only' README.md || fail "README does not state the project license"
 grep -q 'docs/licensing.md' README.md || fail "README does not link docs/licensing.md"

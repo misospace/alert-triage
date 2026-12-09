@@ -23,7 +23,7 @@ Canonical source: https://github.com/misospace/alert-triage.
 
 A repository URL alone points at a moving branch, so each release also delivers source pinned to the exact released revision:
 
-- The release workflow attaches `alert-triage-<version>-source.tar.gz` to the GitHub release. It is a `git archive` of the tagged tree, so it carries the complete corresponding source of that revision, including the `Dockerfile` and build scripts.
+- The release workflow attaches `alert-triage-<version>-source.tar.gz` to the GitHub release for that tag (uploading to the release-please release when one already exists). It is a `git archive` of the tagged tree, so it carries the complete corresponding source of that revision, including the `Dockerfile` and build scripts.
 - The image labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` name the tag and the commit it points at, so a published image can be matched to its source archive.
 - Dependency versions are pinned in `go.mod` and `go.sum`. The source of each pinned dependency is available from its canonical repository at that version (yaml.v3 v3.0.1: https://github.com/go-yaml/yaml/tree/v3.0.1).
 
@@ -33,7 +33,7 @@ Operators of modified versions supporting remote network interaction must promin
 
 ## Reproducible checks
 
-`scripts/check-licensing.sh` fails when a required notice or source reference is missing or has drifted: a dependency added to `go.mod`, a Go toolchain bump not reflected in `THIRD-PARTY-LICENSES`, or a removed notice, label, or source-archive step. It runs in CI on every pull request and in the release workflow before the image is pushed. The CI `docker` job also builds the image and verifies that the notices are present inside it and that the license and source labels are set.
+`scripts/check-licensing.sh` fails when a required notice or source reference is missing or has drifted: a dependency added to `go.mod`, a Go toolchain bump not reflected in `THIRD-PARTY-LICENSES`, or a removed notice, label, or source-archive step. It runs in CI on every pull request and in the release workflow before the image is pushed. The CI `docker` job also builds each published platform (`linux/amd64`, `linux/arm64`) and verifies, per platform, that the notices are present inside the image and that the license, source, and revision labels are set.
 
 ## Open questions for maintainers
 
