@@ -343,13 +343,14 @@ func TestFetchPodLogsConcurrentCallersDoNotRace(t *testing.T) {
 }
 
 // Issue #384: the byte cap used to cut with no marker, so a log truncated
-// mid-line reached the model as if it were the whole tail.
+// mid-line reached the model as if it were the whole tail. The marker leads the
+// body because the cap drops the oldest bytes, not the newest.
 func TestCapLogBody(t *testing.T) {
 	const marker = logTruncationMarker
 
 	t.Run("under cap unchanged no marker", func(t *testing.T) {
 		in := []byte("line one\nline two\n")
-		got := capLogBody(in, false)
+		got := capLogBody(in, false, true)
 		if got != "line one\nline two" {
 			t.Errorf("capLogBody = %q, want trimmed input", got)
 		}
@@ -357,39 +358,50 @@ func TestCapLogBody(t *testing.T) {
 
 	t.Run("exactly at cap no marker", func(t *testing.T) {
 		in := []byte(strings.Repeat("x", podLogByteCap))
-		got := capLogBody(in, false)
+		got := capLogBody(in, false, true)
 		if strings.Contains(got, marker) {
 			t.Errorf("a body that lost no bytes must not carry the marker: %q", got[len(got)-40:])
 		}
 	})
 
-	t.Run("over cap carries marker inside budget", func(t *testing.T) {
+	t.Run("over cap keeps the newest line", func(t *testing.T) {
 		body := ""
 		for i := 0; len(body) < 3*podLogByteCap; i++ {
 			body += fmt.Sprintf("log line %d payload\n", i)
 		}
-		got := capLogBody([]byte(body), true)
-		if !strings.HasSuffix(got, marker) {
-			t.Errorf("truncated body lacks the marker: %q", got[len(got)-60:])
+		got := capLogBody([]byte(body), true, false)
+		if !strings.HasPrefix(got, marker) {
+			t.Errorf("truncated body lacks the leading marker: %q", got[:60])
 		}
 		if len(got) > podLogByteCap {
 			t.Errorf("marker pushed the body past the cap: %d bytes", len(got))
 		}
-		if !strings.HasPrefix(got, "log line 0 payload") {
-			t.Errorf("truncated body lost its head: %q", got[:40])
+		if strings.Contains(got, "log line 0 payload") {
+			t.Errorf("cap kept the oldest line instead of the newest: %q", got[:40])
+		}
+		trimmed := strings.TrimSuffix(body, "\n")
+		last := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+		if !strings.HasSuffix(got, last) {
+			t.Errorf("newest line %q is not the last thing the model reads: %q", last, got[len(got)-40:])
 		}
 	})
 
-	t.Run("cut lands on a line boundary", func(t *testing.T) {
+	t.Run("cut drops a partial leading line", func(t *testing.T) {
 		window := podLogByteCap - len(marker)
-		body := strings.Repeat("filler\n", (window-64)/7) + "trailing line that runs past the cut and must not survive half-written\n"
-		got := capLogBody([]byte(body), true)
-		kept := strings.TrimSuffix(got, marker)
-		if strings.Contains(kept, "trailing line") {
-			t.Errorf("the partial trailing line survived the cut: %q", kept[len(kept)-80:])
+		// The newest `window` bytes begin mid-line: 20 bytes of a long line with
+		// no newline, then full lines ending in the newest line. That 20-byte
+		// partial must be dropped so the kept tail starts on a full line.
+		partial := strings.Repeat("z", 20)
+		tail := "newest event happened\n"
+		gap := window - len(partial) - 1 - len(tail)
+		body := "DROP" + partial + "\n" + strings.Repeat("k", gap-1) + "\n" + tail
+		got := capLogBody([]byte(body), true, false)
+		kept := strings.TrimPrefix(got, marker)
+		if strings.Contains(kept, "z") {
+			t.Errorf("the partial leading line survived the cut: %q", kept[:40])
 		}
-		if !strings.HasSuffix(kept, "filler") {
-			t.Errorf("kept body does not end at a line boundary: %q", kept[len(kept)-40:])
+		if !strings.HasSuffix(kept, "newest event happened") {
+			t.Errorf("kept tail lost the newest line: %q", kept[len(kept)-40:])
 		}
 		if !utf8.ValidString(got) {
 			t.Errorf("cut is not valid UTF-8")
@@ -399,8 +411,8 @@ func TestCapLogBody(t *testing.T) {
 	t.Run("single oversized line keeps the budget", func(t *testing.T) {
 		// Cutting at the last newline when there is only one would collapse
 		// the evidence to nothing, so the rune-boundary fallback must hold.
-		got := capLogBody([]byte(strings.Repeat("ø", 4*podLogByteCap)), true)
-		if !strings.HasSuffix(got, marker) {
+		got := capLogBody([]byte(strings.Repeat("ø", 4*podLogByteCap)), true, false)
+		if !strings.HasPrefix(got, marker) {
 			t.Errorf("oversized single line lacks the marker")
 		}
 		if len(got) < podLogByteCap/2 {
@@ -414,7 +426,7 @@ func TestCapLogBody(t *testing.T) {
 	t.Run("mid-rune cut stays valid UTF-8", func(t *testing.T) {
 		window := podLogByteCap - len(marker)
 		in := []byte(strings.Repeat("a", window-1) + strings.Repeat("é", 100))
-		got := capLogBody(in, true)
+		got := capLogBody(in, true, false)
 		if !utf8.ValidString(got) {
 			t.Errorf("truncated body is not valid UTF-8")
 		}
@@ -423,11 +435,11 @@ func TestCapLogBody(t *testing.T) {
 		}
 	})
 
-	t.Run("secrets stripped before the marker", func(t *testing.T) {
-		in := []byte("api_key=supersecret\n" + strings.Repeat("x", 3*podLogByteCap))
-		got := capLogBody(in, true)
+	t.Run("secrets in the newest bytes are stripped", func(t *testing.T) {
+		in := []byte(strings.Repeat("x", 3*podLogByteCap) + "\napi_key=supersecret\n")
+		got := capLogBody(in, true, false)
 		if strings.Contains(got, "supersecret") {
-			t.Errorf("secret survived truncation: %q", got[:60])
+			t.Errorf("secret in the kept tail survived redaction: %q", got[len(got)-60:])
 		}
 	})
 
@@ -436,17 +448,183 @@ func TestCapLogBody(t *testing.T) {
 		// every match; cutting before redaction could push past the cap.
 		line := "\"password\":\"a\"\n"
 		body := strings.Repeat(line, 3*podLogByteCap/len(line)+1)
-		got := capLogBody([]byte(body), true)
+		got := capLogBody([]byte(body), true, false)
 		if len(got) > podLogByteCap {
 			t.Errorf("redaction pushed the truncated body to %d bytes, cap %d", len(got), podLogByteCap)
 		}
-		if !strings.HasSuffix(got, marker) {
-			t.Errorf("truncated body lacks the marker: %q", got[len(got)-60:])
+		if !strings.HasPrefix(got, marker) {
+			t.Errorf("truncated body lacks the marker: %q", got[:60])
 		}
 		if strings.Contains(got, `"password":"a"`) {
 			t.Errorf("secret value survived redaction: %q", got[:60])
 		}
 	})
+}
+
+// Issue #401: the byte cap kept the front of the tail, so a crash loop's fatal
+// last line — the reason the pod died — was the first thing dropped. The cap
+// must keep the newest bytes, and the fatal line must be the last thing the
+// model reads (the truncation marker now leads the body).
+func TestCapLogBodyKeepsNewestBytes(t *testing.T) {
+	body := "OLDEST LINE the head of the tail\n" +
+		strings.Repeat("routine chatter line\n", 2000) +
+		"fatal: container OOMKilled, exit code 137\n"
+	got := capLogBody([]byte(body), true, false)
+	if !strings.HasPrefix(got, logTruncationMarker) {
+		t.Fatalf("truncated body lacks the leading marker: %q", got[:40])
+	}
+	if len(got) > podLogByteCap {
+		t.Errorf("kept body exceeds cap: %d bytes", len(got))
+	}
+	if !strings.HasSuffix(got, "fatal: container OOMKilled, exit code 137") {
+		t.Errorf("cap dropped the fatal last line: tail=%q", got[len(got)-60:])
+	}
+	if strings.Contains(got, "OLDEST LINE") {
+		t.Errorf("cap kept the oldest bytes instead of the newest: head=%q", got[:60])
+	}
+}
+
+// readCapped reports whether the kept window opens on a line boundary, so
+// capLogBody can tell a partial first line from a whole one before redaction.
+func TestReadCappedWholeFront(t *testing.T) {
+	t.Run("short body is whole and untruncated", func(t *testing.T) {
+		data, more, whole, err := readCapped(strings.NewReader("a\nb\n"), 100)
+		if err != nil {
+			t.Fatalf("readCapped: %v", err)
+		}
+		if more || !whole || string(data) != "a\nb\n" {
+			t.Errorf("got more=%v whole=%v data=%q", more, whole, data)
+		}
+	})
+	t.Run("window front on a line boundary", func(t *testing.T) {
+		body := strings.Repeat("a", 200) + "\n" + strings.Repeat("b", 100)
+		data, more, whole, err := readCapped(strings.NewReader(body), 100)
+		if err != nil {
+			t.Fatalf("readCapped: %v", err)
+		}
+		if !more || !whole {
+			t.Fatalf("more=%v whole=%v, want true/true", more, whole)
+		}
+		if string(data) != strings.Repeat("b", 100) {
+			t.Errorf("window = %q, want the newest 100 bytes", data)
+		}
+	})
+	t.Run("window front mid-line", func(t *testing.T) {
+		_, more, whole, err := readCapped(strings.NewReader(strings.Repeat("b", 101)), 100)
+		if err != nil {
+			t.Fatalf("readCapped: %v", err)
+		}
+		if !more || whole {
+			t.Errorf("more=%v whole=%v, want true/false", more, whole)
+		}
+	})
+}
+
+// When the window's front edge lands exactly on a line boundary the first line
+// is whole: it must be kept (its evidence survives) and redaction must still
+// see it complete. Dropping it unconditionally, as the first fix did, loses a
+// whole line for no security reason.
+func TestCapLogBodyWholeFrontKeepsFirstLine(t *testing.T) {
+	first := "token=FrontFakeValue9" + strings.Repeat("k", 200) + " kept evidence\n"
+	window := first + strings.Repeat("b", podLogByteCap-len(first))
+	if len(window) != podLogByteCap {
+		t.Fatalf("fixture window = %d bytes, want %d", len(window), podLogByteCap)
+	}
+	body := strings.Repeat("a", 200) + "\n" + window
+	data, more, whole, err := readCapped(strings.NewReader(body), podLogByteCap)
+	if err != nil {
+		t.Fatalf("readCapped: %v", err)
+	}
+	if !more {
+		t.Fatalf("fixture did not exercise the window")
+	}
+	if !whole {
+		t.Fatalf("fixture: front edge not on a line boundary")
+	}
+	got := capLogBody(data, more, whole)
+	if !strings.HasPrefix(got, logTruncationMarker) {
+		t.Errorf("truncated body lacks the leading marker: %q", got[:40])
+	}
+	if strings.Contains(got, "FrontFakeValue9") {
+		t.Errorf("secret on the whole first line leaked unredacted: %q", got[:60])
+	}
+	if !strings.Contains(got, "kept evidence") {
+		t.Errorf("complete first line dropped though the front edge was a boundary: %q", got[:60])
+	}
+	if len(got) > podLogByteCap {
+		t.Errorf("kept body exceeds cap: %d bytes", len(got))
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("kept body is not valid UTF-8")
+	}
+}
+
+// The window slide cuts before redaction, so a credential straddling the
+// window's front edge arrives with its keyword already dropped and no longer
+// matchable. The kept tail must never carry such a plaintext value.
+func TestCapLogBodyStraddlingSecretAtWindowEdge(t *testing.T) {
+	// "password=" split four bytes in: the keyword lost, the value kept.
+	// The bytes behind the cut must fill the window exactly, so the front
+	// edge lands mid-keyword rather than safely inside the padding.
+	straddle := func(t *testing.T, suffix string) string {
+		t.Helper()
+		markerTail := "StraddleFakeValue9"
+		value := strings.Repeat("f", podLogByteCap-len("word=")-len(markerTail)-len(suffix)) + markerTail
+		body := strings.Repeat("m", 100) + "pass" + "word=" + value + suffix
+		if off := len(body) - podLogByteCap - 104; off != 0 {
+			t.Fatalf("front edge landed %d bytes off the keyword, fixture broken", off)
+		}
+		return body
+	}
+
+	chain := func(t *testing.T, body string) string {
+		t.Helper()
+		data, more, whole, err := readCapped(strings.NewReader(body), podLogByteCap)
+		if err != nil {
+			t.Fatalf("readCapped: %v", err)
+		}
+		if !more {
+			t.Fatalf("body of %d bytes did not exercise the window", len(body))
+		}
+		return capLogBody(data, more, whole)
+	}
+
+	t.Run("straddle before a full line keeps the line not the secret", func(t *testing.T) {
+		got := chain(t, straddle(t, "\nnewest line\n"))
+		if strings.Contains(got, "StraddleFakeValue9") {
+			t.Errorf("credential straddling the window edge leaked unredacted: %q", got[:80])
+		}
+		if !strings.Contains(got, "newest line") {
+			t.Errorf("whole newest line dropped with the partial: %q", got)
+		}
+	})
+
+	t.Run("secret wholly inside the window is redacted", func(t *testing.T) {
+		body := strings.Repeat("routine log line\n", 4*podLogByteCap/17) + "token=TailFakeValue7\n"
+		got := chain(t, body)
+		if strings.Contains(got, "TailFakeValue7") {
+			t.Errorf("secret inside the window survived redaction: %q", got[len(got)-60:])
+		}
+	})
+}
+
+// The cap is a ceiling even when the read dropped no bytes: redaction grows
+// matches, so an under-cap body can still exceed podLogByteCap after stripping.
+func TestCapLogBodyRedactionGrowthWithoutReaderTruncation(t *testing.T) {
+	body := strings.Repeat("\"password\":\"a\"\n", podLogByteCap/15)
+	if len(body) > podLogByteCap {
+		t.Fatalf("fixture must start under the cap: %d bytes", len(body))
+	}
+	got := capLogBody([]byte(body), false, true)
+	if len(got) > podLogByteCap {
+		t.Errorf("redaction growth pushed the body to %d bytes, cap %d", len(got), podLogByteCap)
+	}
+	if !strings.HasPrefix(got, logTruncationMarker) {
+		t.Errorf("a body truncated by redaction growth lacks the leading marker: %q", got[:40])
+	}
+	if strings.Contains(got, "\"password\":\"a\"") {
+		t.Errorf("secret value survived redaction: %q", got[:60])
+	}
 }
 
 func TestFetchPodLogs_truncatedMarker(t *testing.T) {
@@ -465,8 +643,16 @@ func TestFetchPodLogs_truncatedMarker(t *testing.T) {
 		t.Fatalf("expected 1 log, got %d", len(got))
 	}
 	log := got["ns/pod"]
-	if !strings.HasSuffix(log, logTruncationMarker) {
-		t.Errorf("over-cap log lacks the truncation marker: %q", log[len(log)-60:])
+	if !strings.HasPrefix(log, logTruncationMarker) {
+		t.Errorf("over-cap log lacks the leading truncation marker: %q", log[:60])
+	}
+	trimmed := strings.TrimSuffix(body, "\n")
+	last := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+	if !strings.HasSuffix(log, last) {
+		t.Errorf("newest line %q is not the last thing kept: %q", last, log[len(log)-60:])
+	}
+	if strings.Contains(log, "container log 0\n") {
+		t.Errorf("oldest line survived the cap instead of the newest: %q", log[:60])
 	}
 	if !utf8.ValidString(log) {
 		t.Errorf("truncated pod log is not valid UTF-8")

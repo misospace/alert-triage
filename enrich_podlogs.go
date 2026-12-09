@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // podLogTail is the maximum number of lines to fetch per unhealthy pod.
@@ -18,13 +17,16 @@ const podLogTail = 20
 
 // podLogByteCap bounds the log body kept per pod. A single line can exceed it,
 // so exceeding the cap is a truncation the reader must be told about, not a
-// silent fact (issue #384).
+// silent fact (issue #384). When the cap bites, the newest bytes are kept: the
+// reason a pod died is the last line, not the first (issue #401).
 const podLogByteCap = 4096
 
-// logTruncationMarker ends a body cut by podLogByteCap, inside the cap. The
-// fenced log block is quoted data, so a tail that merely stops mid-sentence
+// logTruncationMarker leads a body cut by podLogByteCap, inside the cap. The
+// cap drops the oldest bytes, so the marker sits at the front to say earlier
+// lines were dropped, not that the newest line — the reason the pod died — is
+// incomplete. The fenced log block is quoted data, and a bare cut mid-sentence
 // reads to the model as the whole story.
-const logTruncationMarker = "\n... (log truncated)"
+const logTruncationMarker = "... (log truncated)\n"
 
 // DefaultPodLogConcurrency caps how many per-pod log GETs run at once inside
 // a single fetchPodLogs call. The reads run in parallel so one stalled
@@ -69,52 +71,98 @@ type podLogProvenance struct {
 	Stream    string // "current" or "previous"
 }
 
-// readCapped reads at most n bytes and reports whether the body continued
-// past them. A plain LimitReader cannot tell "exactly n" from "at least n",
-// which is why reads at the cap used to truncate silently.
-func readCapped(r io.Reader, n int) ([]byte, bool, error) {
-	data, err := io.ReadAll(io.LimitReader(r, int64(n)+1))
-	if err != nil {
-		return nil, false, err
-	}
-	more := len(data) > n
-	if more {
-		data = data[:n]
-	}
-	return data, more, nil
-}
-
-// capLogBody redacts b and, when the read hit podLogByteCap (more, which the
-// reader derives and this trusts), cuts the redacted bytes so that a
-// truncation marker still fits inside the cap. The cut prefers a line break
-// costing at most half the budget — a half line would otherwise end a tail
-// that reads as complete lines — and otherwise a UTF-8 rune boundary, so the
-// result always decodes.
-func capLogBody(b []byte, more bool) string {
-	if !more {
-		return stripSecrets(strings.TrimSpace(string(b)))
-	}
-	// Redact before cutting: [REDACTED] can lengthen short secrets past
-	// the budget the marker reserves.
-	b = []byte(stripSecrets(string(b)))
-	window := min(len(b), podLogByteCap-len(logTruncationMarker))
-	keep := window
-	if nl := bytes.LastIndexByte(b[:window], '\n'); nl >= window/2 {
-		keep = nl
-	}
-	body := strings.TrimSpace(string(trimPartialRune(b[:keep])))
-	return body + logTruncationMarker
-}
-
-// trimPartialRune drops a trailing partial rune so a cap landing mid-rune
-// does not emit invalid UTF-8. A real U+FFFD decodes with size 3 and stays.
-func trimPartialRune(b []byte) []byte {
-	for len(b) > 0 {
-		r, size := utf8.DecodeLastRune(b)
-		if r != utf8.RuneError || size > 1 {
-			break
+// readCapped reads the whole body but keeps only its last n bytes, reporting
+// whether the body was longer than n and whether the kept window starts on a
+// line boundary. The bytes worth keeping when a cap bites are the newest ones —
+// a crash loop's fatal line is the tail's last line — so the window slides
+// rather than pinning to the front the way io.LimitReader does (issue #401).
+// The buffer stays bounded to the window; the read itself cannot stop early,
+// because the tail is not known until EOF. Body volume is bounded by the
+// apiserver's tailLines and the shared client timeout, and a read that outlives
+// it drops that one pod's log.
+//
+// wholeFront is true when the byte just before the window is a newline, so the
+// window opens at a line start and its first line is whole. capLogBody needs
+// this: it can tell a partial first line from a whole one only by that dropped
+// byte, and redaction must see whole lines (issue #401 security review).
+func readCapped(r io.Reader, n int) (data []byte, truncated bool, wholeFront bool, err error) {
+	const chunk = 1 << 12
+	buf := make([]byte, 0, n+chunk)
+	tmp := make([]byte, chunk)
+	more := false
+	front := true
+	for {
+		rd, readErr := r.Read(tmp)
+		if rd > 0 {
+			buf = append(buf, tmp[:rd]...)
+			if len(buf) > n {
+				// The byte dropped off the front is the window's new
+				// predecessor, so only the last slide decides wholeFront.
+				front = buf[len(buf)-n-1] == '\n'
+				copy(buf, buf[len(buf)-n:])
+				buf = buf[:n]
+				more = true
+			}
 		}
-		b = b[:len(b)-1]
+		if readErr == io.EOF {
+			return buf, more, front, nil
+		}
+		if readErr != nil {
+			return nil, false, false, readErr
+		}
+	}
+}
+
+// capLogBody redacts b and keeps the newest bytes inside podLogByteCap, with
+// the truncation marker at the front inside the cap whenever any byte was
+// dropped. The window's partial leading line is dropped before redaction, but
+// only when the front edge cut mid-line (wholeFront false); a whole first line
+// stays so redaction sees it complete and its evidence is kept. The ceiling is
+// enforced after redaction, and the final cut prefers a line break costing at
+// most half the budget and otherwise a UTF-8 rune boundary, so the result
+// always decodes.
+func capLogBody(b []byte, more bool, wholeFront bool) string {
+	// A secret straddling the window's front edge has its keyword in bytes the
+	// reader dropped, so redaction can no longer match it. Drop the partial
+	// leading line first, so redaction only ever sees whole lines. Skip the
+	// drop when wholeFront reports the edge on a line boundary: the first line
+	// is complete, redaction can match it, and dropping it would lose a whole
+	// line's evidence for nothing. Residual: a single line longer than the
+	// window has no newline to cut on, so its kept tail sits behind a keyword
+	// no redactor will ever see.
+	if more && !wholeFront {
+		if nl := bytes.IndexByte(b, '\n'); nl >= 0 {
+			b = b[nl+1:]
+		}
+	}
+	s := stripSecrets(string(b))
+	// Redaction growth is a truncation the reader never reported, so the cap
+	// is enforced again after it and the body gains the marker.
+	budget := podLogByteCap
+	if more {
+		budget -= len(logTruncationMarker)
+	}
+	if len(s) > budget {
+		budget = podLogByteCap - len(logTruncationMarker)
+		start := len(s) - budget
+		if nl := strings.IndexByte(s[start:], '\n'); nl >= 0 && nl <= budget/2 {
+			start += nl + 1
+		}
+		s = string(trimLeadingRune([]byte(s[start:])))
+		more = true
+	}
+	body := strings.TrimSpace(s)
+	if more {
+		body = logTruncationMarker + body
+	}
+	return body
+}
+
+// trimLeadingRune drops leading UTF-8 continuation bytes so a cap landing
+// mid-rune at the front of a kept tail does not emit invalid UTF-8.
+func trimLeadingRune(b []byte) []byte {
+	for len(b) > 0 && b[0]&0xC0 == 0x80 {
+		b = b[1:]
 	}
 	return b
 }
@@ -208,7 +256,7 @@ func (k *kube) fetchPodLogs(ctx context.Context, specs []podLogSpec, concurrency
 				resp.Body.Close()
 				return
 			}
-			data, more, err := readCapped(resp.Body, podLogByteCap)
+			data, more, wholeFront, err := readCapped(resp.Body, podLogByteCap)
 			resp.Body.Close()
 			if err != nil {
 				return
@@ -217,7 +265,7 @@ func (k *kube) fetchPodLogs(ctx context.Context, specs []podLogSpec, concurrency
 			// concurrent; the cap, secret stripping, and truncation marker are
 			// per body.
 			mu.Lock()
-			logs[key] = capLogBody(data, more)
+			logs[key] = capLogBody(data, more, wholeFront)
 			mu.Unlock()
 		}(key, path)
 		// Provenance is derived from the spec, so it is recorded before
