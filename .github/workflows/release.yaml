@@ -18,7 +18,7 @@ jobs:
       - name: Package corresponding source
         run: |
           git archive --format=tar.gz --prefix="alert-triage-$GITHUB_REF_NAME/" \
-            --output="alert-triage-$GITHUB_REF_NAME-source.tar.gz" HEAD
+            --output="$RUNNER_TEMP/alert-triage-$GITHUB_REF_NAME-source.tar.gz" HEAD
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -29,6 +29,22 @@ jobs:
       - name: Version from tag
         id: v
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Verify the multi-platform manifest before publishing
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=${{ steps.v.outputs.version }} \
+            --build-arg REVISION=${{ github.sha }} \
+            --output type=oci,dest=/tmp/release-multi.tar .
+          index="$(tar -xOf /tmp/release-multi.tar index.json)"
+          # index.json references the manifest list; platform descriptors live inside that blob.
+          list_digest="$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$index" | head -n1)"
+          [ -n "$list_digest" ] || { echo "::error::no manifest-list digest in the OCI layout index"; exit 1; }
+          list="$(tar -xOf /tmp/release-multi.tar "blobs/${list_digest%%:*}/${list_digest#sha256:}")"
+          for arch in amd64 arm64; do
+            grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$list" || { echo "::error::the release build publishes no linux/$arch platform"; exit 1; }
+          done
+          rm -f /tmp/release-multi.tar
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -43,22 +59,6 @@ jobs:
             ghcr.io/misospace/alert-triage:latest
           labels: |
             org.opencontainers.image.source=https://github.com/misospace/alert-triage
-      - name: GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          archive="alert-triage-$GITHUB_REF_NAME-source.tar.gz"
-          # Release-please creates the release alongside the tag push; wait for it so the
-          # archive attaches to it instead of failing a create on an existing release.
-          for _ in 1 2 3 4 5 6; do
-            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$archive"
-              exit 0
-            fi
-            sleep 10
-          done
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes "$archive"
       - name: Verify the published manifest
         run: |
           set -euo pipefail
@@ -74,3 +74,19 @@ jobs:
             grep -q '"org.opencontainers.image.revision":"${{ github.sha }}"' <<<"$config" || { echo "::error::the published linux/$arch config does not label the released revision"; exit 1; }
             grep -q '"org.opencontainers.image.licenses":"AGPL-3.0-only"' <<<"$config" || { echo "::error::the published linux/$arch config does not label AGPL-3.0-only"; exit 1; }
           done
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/alert-triage-$GITHUB_REF_NAME-source.tar.gz"
+          # Release-please creates the release alongside the tag push; wait for it so the
+          # archive attaches to it instead of failing a create on an existing release.
+          for _ in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$archive"
+              exit 0
+            fi
+            sleep 10
+          done
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes "$archive"
