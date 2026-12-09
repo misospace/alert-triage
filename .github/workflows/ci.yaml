@@ -32,6 +32,8 @@ jobs:
             echo "::error::Go version mismatch: go.mod=$mod_version Dockerfile=$docker_version"
             exit 1
           fi
+      - name: Licensing compliance check
+        run: ./scripts/check-licensing.sh
   docker:
     runs-on: ubuntu-latest
     steps:
@@ -42,3 +44,17 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: alert-triage:ci
+      - name: Verify license notices in the built image
+        run: |
+          set -euo pipefail
+          cid="$(docker create alert-triage:ci)"
+          for f in LICENSE NOTICE THIRD-PARTY-LICENSES; do
+            docker cp "$cid:/usr/share/doc/alert-triage/$f" "/tmp/image-$f"
+            test -s "/tmp/image-$f" || { echo "::error::/usr/share/doc/alert-triage/$f is missing or empty in the built image"; exit 1; }
+          done
+          docker rm "$cid" >/dev/null
+          labels="$(docker inspect --format '{{ json .Config.Labels }}' alert-triage:ci)"
+          grep -q '"org.opencontainers.image.licenses":"AGPL-3.0-only"' <<<"$labels" || { echo "::error::built image is missing the license label"; exit 1; }
+          grep -q '"org.opencontainers.image.source":"https://github.com/misospace/alert-triage"' <<<"$labels" || { echo "::error::built image is missing the source label"; exit 1; }

@@ -2,3 +2,5 @@ Alert Triage
 Copyright 2026 The Alert Triage contributors.
 
 Alert Triage is distributed under AGPL-3.0-only. Independently licensed third-party components retain their respective terms.
+
+The binary statically links the Go runtime and standard library (BSD 3-Clause) and gopkg.in/yaml.v3 (MIT and Apache License 2.0). Their full license texts are in THIRD-PARTY-LICENSES. The container base image (gcr.io/distroless/static-debian13) carries Debian components under their respective free licenses.

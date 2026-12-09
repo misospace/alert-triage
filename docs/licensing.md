@@ -2,6 +2,39 @@
 
 Alert Triage is distributed under [AGPL-3.0-only](../LICENSE). Commercial and private use are permitted under its terms. Independent third-party components retain their respective licenses.
 
-Distributors must convey required notices and complete corresponding source under the applicable licenses. Operators of modified versions supporting remote network interaction must prominently offer the actual deployed version's corresponding source to remote users at no charge under AGPL section 13. Match source to the exact deployed revision, including modifications and required build and installation scripts. No secrets or unrelated repositories need to be published.
+## What ships, and under which license
 
-Canonical source: https://github.com/misospace/alert-triage. Image license metadata describes the project, not independently licensed base-image components or dependencies. Verify actual published artifacts, bundled Go dependency notices, and version-specific source delivery separately.
+The published artifact is the container image `ghcr.io/misospace/alert-triage`, built from the [Dockerfile](../Dockerfile). It contains:
+
+| Component | Where it ships | License |
+| --- | --- | --- |
+| Alert Triage code (this repository) | the `/alert-triage` binary | AGPL-3.0-only ([LICENSE](../LICENSE)) |
+| Go runtime and standard library | statically linked into the binary | BSD 3-Clause (text in [THIRD-PARTY-LICENSES](../THIRD-PARTY-LICENSES)) |
+| gopkg.in/yaml.v3 v3.0.1 | statically linked into the binary | MIT and Apache License 2.0 (texts in [THIRD-PARTY-LICENSES](../THIRD-PARTY-LICENSES)) |
+| Base image `gcr.io/distroless/static-debian13:nonroot` | image layers | Debian packages under their respective free licenses |
+
+`gopkg.in/check.v1` appears in `go.sum` as a test dependency of yaml.v3. This program does not import it and it does not ship.
+
+The image carries the notices at `/usr/share/doc/alert-triage/` (`LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES`) and labels itself with `org.opencontainers.image.licenses`, `org.opencontainers.image.source`, `org.opencontainers.image.version`, and `org.opencontainers.image.revision`. Image license metadata describes the project, not independently licensed base-image components or dependencies.
+
+## Source delivery
+
+Canonical source: https://github.com/misospace/alert-triage.
+
+A repository URL alone points at a moving branch, so each release also delivers source pinned to the exact released revision:
+
+- The release workflow attaches `alert-triage-<version>-source.tar.gz` to the GitHub release. It is a `git archive` of the tagged tree, so it carries the complete corresponding source of that revision, including the `Dockerfile` and build scripts.
+- The image labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` name the tag and the commit it points at, so a published image can be matched to its source archive.
+- Dependency versions are pinned in `go.mod` and `go.sum`. The source of each pinned dependency is available from its canonical repository at that version (yaml.v3 v3.0.1: https://github.com/go-yaml/yaml/tree/v3.0.1).
+
+## Operators of modified versions
+
+Operators of modified versions supporting remote network interaction must prominently offer the actual deployed version's corresponding source to remote users at no charge under AGPL section 13. Match source to the exact deployed revision, including modifications and required build and installation scripts. No secrets or unrelated repositories need to be published.
+
+## Reproducible checks
+
+`scripts/check-licensing.sh` fails when a required notice or source reference is missing or has drifted: a dependency added to `go.mod`, a Go toolchain bump not reflected in `THIRD-PARTY-LICENSES`, or a removed notice, label, or source-archive step. It runs in CI on every pull request and in the release workflow before the image is pushed. The CI `docker` job also builds the image and verifies that the notices are present inside it and that the license and source labels are set.
+
+## Open questions for maintainers
+
+- **Base-image notices.** The distroless static image carries no package-manager metadata, so per-package Debian license notices cannot be extracted from it automatically. Bundling them would mean maintaining a manual list per base-image digest. Decide whether that is required or desirable for this distribution; until then the base image is documented here rather than bundled.
