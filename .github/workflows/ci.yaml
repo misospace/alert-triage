@@ -72,6 +72,10 @@ jobs:
             --build-arg VERSION=0.0.0-ci --build-arg REVISION="$GITHUB_SHA" \
             --output type=oci,dest=/tmp/multi.tar .
           index="$(tar -xOf /tmp/multi.tar index.json)"
+          # index.json references the manifest list; platform descriptors live inside that blob.
+          list_digest="$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$index" | head -n1)"
+          [ -n "$list_digest" ] || { echo "::error::no manifest-list digest in the OCI layout index"; exit 1; }
+          list="$(tar -xOf /tmp/multi.tar "blobs/${list_digest%%:*}/${list_digest#sha256:}")"
           for arch in amd64 arm64; do
-            grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$index" || { echo "::error::the multi-platform build publishes no linux/$arch platform"; exit 1; }
+            grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" <<<"$list" || { echo "::error::the multi-platform build publishes no linux/$arch platform"; exit 1; }
           done
