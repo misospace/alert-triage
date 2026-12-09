@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -2017,10 +2018,14 @@ func truncate(s string, n int) string {
 	return clamp(strings.ReplaceAll(strings.TrimSpace(s), "\n", " "), n)
 }
 
-// clamp shortens a string without disturbing its line breaks.
+// clamp shortens a string without disturbing its line breaks, backing off a
+// mid-rune cut so alert text carrying emoji or CJK never emits split UTF-8.
 func clamp(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "..."
 }

@@ -457,6 +457,24 @@ func TestClamp(t *testing.T) {
 	if got2 != short {
 		t.Errorf("clamp short = %q, want %q", got2, short)
 	}
+	// A cap landing inside a multi-byte rune backs off to the boundary
+	// rather than splitting it (issue #400).
+	cjk := strings.Repeat("世", 2000) // 3 bytes per rune
+	got3 := clamp(cjk, 100)
+	if want := strings.Repeat("世", 33) + "..."; got3 != want {
+		t.Errorf("clamp cjk = %q, want %q", got3, want)
+	}
+	if !utf8.ValidString(got3) {
+		t.Errorf("clamp cjk produced invalid UTF-8: %q", got3)
+	}
+	emoji := strings.Repeat("🚨", 100) // 4 bytes per rune
+	got4 := clamp(emoji, 7)
+	if want := "🚨..."; got4 != want {
+		t.Errorf("clamp emoji = %q, want %q", got4, want)
+	}
+	if !utf8.ValidString(got4) {
+		t.Errorf("clamp emoji produced invalid UTF-8: %q", got4)
+	}
 }
 
 // narrateCfg builds a Config wired to a model API URL (the test server).
