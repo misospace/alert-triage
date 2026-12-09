@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // podLogTail is the maximum number of lines to fetch per unhealthy pod.
@@ -18,7 +17,8 @@ const podLogTail = 20
 
 // podLogByteCap bounds the log body kept per pod. A single line can exceed it,
 // so exceeding the cap is a truncation the reader must be told about, not a
-// silent fact (issue #384).
+// silent fact (issue #384). When the cap bites, the newest bytes are kept: the
+// reason a pod died is the last line, not the first (issue #401).
 const podLogByteCap = 4096
 
 // logTruncationMarker ends a body cut by podLogByteCap, inside the cap. The
@@ -69,27 +69,42 @@ type podLogProvenance struct {
 	Stream    string // "current" or "previous"
 }
 
-// readCapped reads at most n bytes and reports whether the body continued
-// past them. A plain LimitReader cannot tell "exactly n" from "at least n",
-// which is why reads at the cap used to truncate silently.
+// readCapped reads the whole body but keeps only its last n bytes, reporting
+// whether the body was longer than n. The bytes worth keeping when a cap bites
+// are the newest ones — a crash loop's fatal line is the tail's last line — so
+// the window slides rather than pinning to the front the way io.LimitReader
+// does (issue #401). Bounding the buffer to the window keeps an oversized log
+// line from growing the read with the body.
 func readCapped(r io.Reader, n int) ([]byte, bool, error) {
-	data, err := io.ReadAll(io.LimitReader(r, int64(n)+1))
-	if err != nil {
-		return nil, false, err
+	const chunk = 1 << 12
+	buf := make([]byte, 0, n+chunk)
+	tmp := make([]byte, chunk)
+	more := false
+	for {
+		rd, err := r.Read(tmp)
+		if rd > 0 {
+			buf = append(buf, tmp[:rd]...)
+			if len(buf) > n {
+				copy(buf, buf[len(buf)-n:])
+				buf = buf[:n]
+				more = true
+			}
+		}
+		if err == io.EOF {
+			return buf, more, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
 	}
-	more := len(data) > n
-	if more {
-		data = data[:n]
-	}
-	return data, more, nil
 }
 
 // capLogBody redacts b and, when the read hit podLogByteCap (more, which the
-// reader derives and this trusts), cuts the redacted bytes so that a
-// truncation marker still fits inside the cap. The cut prefers a line break
-// costing at most half the budget — a half line would otherwise end a tail
-// that reads as complete lines — and otherwise a UTF-8 rune boundary, so the
-// result always decodes.
+// reader derives and this trusts), keeps the newest bytes so that a truncation
+// marker still fits inside the cap. The cut drops from the front, preferring to
+// drop a leading partial line when that costs at most half the budget — a lone
+// oversized line would otherwise collapse — and otherwise a UTF-8 rune boundary,
+// so the result always decodes.
 func capLogBody(b []byte, more bool) string {
 	if !more {
 		return stripSecrets(strings.TrimSpace(string(b)))
@@ -97,24 +112,26 @@ func capLogBody(b []byte, more bool) string {
 	// Redact before cutting: [REDACTED] can lengthen short secrets past
 	// the budget the marker reserves.
 	b = []byte(stripSecrets(string(b)))
-	window := min(len(b), podLogByteCap-len(logTruncationMarker))
-	keep := window
-	if nl := bytes.LastIndexByte(b[:window], '\n'); nl >= window/2 {
-		keep = nl
+	window := podLogByteCap - len(logTruncationMarker)
+	if len(b) > window {
+		start := len(b) - window
+		if nl := bytes.IndexByte(b[start:], '\n'); nl >= 0 && nl <= window/2 {
+			start += nl + 1
+		}
+		b = b[start:]
 	}
-	body := strings.TrimSpace(string(trimPartialRune(b[:keep])))
+	// readCapped slices the last podLogByteCap bytes, which can start mid-rune;
+	// align the front whether or not the cut above moved start.
+	b = trimLeadingRune(b)
+	body := strings.TrimSpace(string(b))
 	return body + logTruncationMarker
 }
 
-// trimPartialRune drops a trailing partial rune so a cap landing mid-rune
-// does not emit invalid UTF-8. A real U+FFFD decodes with size 3 and stays.
-func trimPartialRune(b []byte) []byte {
-	for len(b) > 0 {
-		r, size := utf8.DecodeLastRune(b)
-		if r != utf8.RuneError || size > 1 {
-			break
-		}
-		b = b[:len(b)-1]
+// trimLeadingRune drops leading UTF-8 continuation bytes so a cap landing
+// mid-rune at the front of a kept tail does not emit invalid UTF-8.
+func trimLeadingRune(b []byte) []byte {
+	for len(b) > 0 && b[0]&0xC0 == 0x80 {
+		b = b[1:]
 	}
 	return b
 }

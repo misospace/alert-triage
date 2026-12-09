@@ -363,7 +363,7 @@ func TestCapLogBody(t *testing.T) {
 		}
 	})
 
-	t.Run("over cap carries marker inside budget", func(t *testing.T) {
+	t.Run("over cap keeps the newest line", func(t *testing.T) {
 		body := ""
 		for i := 0; len(body) < 3*podLogByteCap; i++ {
 			body += fmt.Sprintf("log line %d payload\n", i)
@@ -375,21 +375,32 @@ func TestCapLogBody(t *testing.T) {
 		if len(got) > podLogByteCap {
 			t.Errorf("marker pushed the body past the cap: %d bytes", len(got))
 		}
-		if !strings.HasPrefix(got, "log line 0 payload") {
-			t.Errorf("truncated body lost its head: %q", got[:40])
+		if strings.HasPrefix(got, "log line 0 payload") {
+			t.Errorf("cap kept the oldest line instead of the newest: %q", got[:40])
+		}
+		trimmed := strings.TrimSuffix(body, "\n")
+		last := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+		if !strings.Contains(got, last) {
+			t.Errorf("newest line %q dropped from the tail: %q", last, got[len(got)-40:])
 		}
 	})
 
-	t.Run("cut lands on a line boundary", func(t *testing.T) {
+	t.Run("cut drops a partial leading line", func(t *testing.T) {
 		window := podLogByteCap - len(marker)
-		body := strings.Repeat("filler\n", (window-64)/7) + "trailing line that runs past the cut and must not survive half-written\n"
+		// The newest `window` bytes begin mid-line: 20 bytes of a long line with
+		// no newline, then full lines ending in the newest line. That 20-byte
+		// partial must be dropped so the kept tail starts on a full line.
+		partial := strings.Repeat("z", 20)
+		tail := "newest event happened\n"
+		gap := window - len(partial) - 1 - len(tail)
+		body := "DROP" + partial + "\n" + strings.Repeat("k", gap-1) + "\n" + tail
 		got := capLogBody([]byte(body), true)
 		kept := strings.TrimSuffix(got, marker)
-		if strings.Contains(kept, "trailing line") {
-			t.Errorf("the partial trailing line survived the cut: %q", kept[len(kept)-80:])
+		if strings.Contains(kept, "z") {
+			t.Errorf("the partial leading line survived the cut: %q", kept[:40])
 		}
-		if !strings.HasSuffix(kept, "filler") {
-			t.Errorf("kept body does not end at a line boundary: %q", kept[len(kept)-40:])
+		if !strings.HasSuffix(kept, "newest event happened") {
+			t.Errorf("kept tail lost the newest line: %q", kept[len(kept)-40:])
 		}
 		if !utf8.ValidString(got) {
 			t.Errorf("cut is not valid UTF-8")
@@ -423,11 +434,11 @@ func TestCapLogBody(t *testing.T) {
 		}
 	})
 
-	t.Run("secrets stripped before the marker", func(t *testing.T) {
-		in := []byte("api_key=supersecret\n" + strings.Repeat("x", 3*podLogByteCap))
+	t.Run("secrets in the newest bytes are stripped", func(t *testing.T) {
+		in := []byte(strings.Repeat("x", 3*podLogByteCap) + "\napi_key=supersecret\n")
 		got := capLogBody(in, true)
 		if strings.Contains(got, "supersecret") {
-			t.Errorf("secret survived truncation: %q", got[:60])
+			t.Errorf("secret in the kept tail survived redaction: %q", got[len(got)-60:])
 		}
 	})
 
@@ -449,6 +460,28 @@ func TestCapLogBody(t *testing.T) {
 	})
 }
 
+// Issue #401: the byte cap kept the front of the tail, so a crash loop's fatal
+// last line — the reason the pod died — was the first thing dropped. The cap
+// must keep the newest bytes.
+func TestCapLogBodyKeepsNewestBytes(t *testing.T) {
+	body := "OLDEST LINE the head of the tail\n" +
+		strings.Repeat("routine chatter line\n", 2000) +
+		"fatal: container OOMKilled, exit code 137\n"
+	got := capLogBody([]byte(body), true)
+	if !strings.HasSuffix(got, logTruncationMarker) {
+		t.Fatalf("truncated body lacks the marker: %q", got[len(got)-40:])
+	}
+	if len(got) > podLogByteCap {
+		t.Errorf("kept body exceeds cap: %d bytes", len(got))
+	}
+	if !strings.Contains(got, "fatal: container OOMKilled, exit code 137") {
+		t.Errorf("cap dropped the fatal last line: tail=%q", got[len(got)-60:])
+	}
+	if strings.Contains(got, "OLDEST LINE") {
+		t.Errorf("cap kept the oldest bytes instead of the newest: head=%q", got[:60])
+	}
+}
+
 func TestFetchPodLogs_truncatedMarker(t *testing.T) {
 	body := ""
 	for i := 0; len(body) < 2*podLogByteCap; i++ {
@@ -467,6 +500,14 @@ func TestFetchPodLogs_truncatedMarker(t *testing.T) {
 	log := got["ns/pod"]
 	if !strings.HasSuffix(log, logTruncationMarker) {
 		t.Errorf("over-cap log lacks the truncation marker: %q", log[len(log)-60:])
+	}
+	trimmed := strings.TrimSuffix(body, "\n")
+	last := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+	if !strings.Contains(log, last) {
+		t.Errorf("newest line %q dropped from the tail: %q", last, log[len(log)-60:])
+	}
+	if strings.Contains(log, "container log 0\n") {
+		t.Errorf("oldest line survived the cap instead of the newest: %q", log[:60])
 	}
 	if !utf8.ValidString(log) {
 		t.Errorf("truncated pod log is not valid UTF-8")
