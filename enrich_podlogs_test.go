@@ -482,6 +482,74 @@ func TestCapLogBodyKeepsNewestBytes(t *testing.T) {
 	}
 }
 
+// The window slide cuts before redaction, so a credential straddling the
+// window's front edge arrives with its keyword already dropped and no longer
+// matchable. The kept tail must never carry such a plaintext value.
+func TestCapLogBodyStraddlingSecretAtWindowEdge(t *testing.T) {
+	// "password=" split four bytes in: the keyword lost, the value kept.
+	// The bytes behind the cut must fill the window exactly, so the front
+	// edge lands mid-keyword rather than safely inside the padding.
+	straddle := func(t *testing.T, suffix string) string {
+		t.Helper()
+		markerTail := "StraddleFakeValue9"
+		value := strings.Repeat("f", podLogByteCap-len("word=")-len(markerTail)-len(suffix)) + markerTail
+		body := strings.Repeat("m", 100) + "pass" + "word=" + value + suffix
+		if off := len(body) - podLogByteCap - 104; off != 0 {
+			t.Fatalf("front edge landed %d bytes off the keyword, fixture broken", off)
+		}
+		return body
+	}
+
+	chain := func(t *testing.T, body string) string {
+		t.Helper()
+		data, more, err := readCapped(strings.NewReader(body), podLogByteCap)
+		if err != nil {
+			t.Fatalf("readCapped: %v", err)
+		}
+		if !more {
+			t.Fatalf("body of %d bytes did not exercise the window", len(body))
+		}
+		return capLogBody(data, more)
+	}
+
+	t.Run("straddle before a full line keeps the line not the secret", func(t *testing.T) {
+		got := chain(t, straddle(t, "\nnewest line\n"))
+		if strings.Contains(got, "StraddleFakeValue9") {
+			t.Errorf("credential straddling the window edge leaked unredacted: %q", got[:80])
+		}
+		if !strings.Contains(got, "newest line") {
+			t.Errorf("whole newest line dropped with the partial: %q", got)
+		}
+	})
+
+	t.Run("secret wholly inside the window is redacted", func(t *testing.T) {
+		body := strings.Repeat("routine log line\n", 4*podLogByteCap/17) + "token=TailFakeValue7\n"
+		got := chain(t, body)
+		if strings.Contains(got, "TailFakeValue7") {
+			t.Errorf("secret inside the window survived redaction: %q", got[len(got)-60:])
+		}
+	})
+}
+
+// The cap is a ceiling even when the read dropped no bytes: redaction grows
+// matches, so an under-cap body can still exceed podLogByteCap after stripping.
+func TestCapLogBodyRedactionGrowthWithoutReaderTruncation(t *testing.T) {
+	body := strings.Repeat("\"password\":\"a\"\n", podLogByteCap/15)
+	if len(body) > podLogByteCap {
+		t.Fatalf("fixture must start under the cap: %d bytes", len(body))
+	}
+	got := capLogBody([]byte(body), false)
+	if len(got) > podLogByteCap {
+		t.Errorf("redaction growth pushed the body to %d bytes, cap %d", len(got), podLogByteCap)
+	}
+	if !strings.HasSuffix(got, logTruncationMarker) {
+		t.Errorf("a body truncated by redaction growth lacks the marker: %q", got[len(got)-40:])
+	}
+	if strings.Contains(got, "\"password\":\"a\"") {
+		t.Errorf("secret value survived redaction: %q", got[:60])
+	}
+}
+
 func TestFetchPodLogs_truncatedMarker(t *testing.T) {
 	body := ""
 	for i := 0; len(body) < 2*podLogByteCap; i++ {
