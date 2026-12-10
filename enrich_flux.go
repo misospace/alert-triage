@@ -54,27 +54,39 @@ func (k *kube) resolveCommitRelevance(ctx context.Context, gh *gitHubClient, see
 	if gh == nil {
 		return nil
 	}
-	if len(seenPods) == 0 {
-		return nil
-	}
-	type key struct{ ns, name string }
-	seen := map[key]bool{}
 	var out []CommitRelevance
-	for _, p := range seenPods {
-		kustom := p.Annotations["kustomize.toolkit.fluxcd.io/name"]
-		if kustom == "" {
+	for _, kk := range podsKustomizations(seenPods) {
+		out = append(out, k.fluxKustomizationRelevance(ctx, gh, kk.ns, kk.name))
+	}
+	return out
+}
+
+// podsKustomizations returns the distinct Flux Kustomizations the pods
+// resolved to, in first-seen order: each pod's
+// kustomize.toolkit.fluxcd.io/name annotation, addressed in the annotation's
+// namespace or, when the annotation carries none, the pod's own. The two
+// callers that emit one record per distinct Kustomization — the topology
+// record and the commit-relevance lookup — share this walk; resolveRepoPaths
+// walks every pod instead and shares the reads themselves through the flush
+// memo.
+func podsKustomizations(pods []podRef) []kustomizationKey {
+	seen := map[kustomizationKey]bool{}
+	var out []kustomizationKey
+	for _, p := range pods {
+		name := p.Annotations["kustomize.toolkit.fluxcd.io/name"]
+		if name == "" {
 			continue
 		}
 		ns := p.Annotations["kustomize.toolkit.fluxcd.io/namespace"]
 		if ns == "" {
 			ns = p.Namespace
 		}
-		kk := key{ns: ns, name: kustom}
-		if seen[kk] {
+		key := kustomizationKey{ns: ns, name: name}
+		if seen[key] {
 			continue
 		}
-		seen[kk] = true
-		out = append(out, k.fluxKustomizationRelevance(ctx, gh, ns, kustom))
+		seen[key] = true
+		out = append(out, key)
 	}
 	return out
 }
@@ -465,25 +477,11 @@ func (k *kube) resolveRepoPaths(ctx context.Context, pods []podRef, cfg *Config)
 //     text from a single enforcement point and a hostile value can never
 //     forge a line or a fence out of it.
 func (k *kube) resolveKustomizationTopology(ctx context.Context, pods []podRef) []string {
-	seen := map[string]bool{}
 	var out []string
 	// Parity with the resolveRepoPaths rejection rule: refuse, do not rewrite.
 	safe := func(v string) bool { return !strings.ContainsAny(v, "\x00\\%") }
-	for _, p := range pods {
-		kustom := p.Annotations["kustomize.toolkit.fluxcd.io/name"]
-		if kustom == "" {
-			continue
-		}
-		ns := p.Annotations["kustomize.toolkit.fluxcd.io/namespace"]
-		if ns == "" {
-			ns = p.Namespace
-		}
-		key := ns + "/" + kustom
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		spec, _, err := k.fluxKustomization(ctx, ns, kustom)
+	for _, kk := range podsKustomizations(pods) {
+		spec, _, err := k.fluxKustomization(ctx, kk.ns, kk.name)
 		if err != nil {
 			continue
 		}
@@ -522,7 +520,7 @@ func (k *kube) resolveKustomizationTopology(ctx context.Context, pods []podRef) 
 			}
 		}
 		var rec []string
-		head := "kustomization " + ns + "/" + kustom
+		head := "kustomization " + kk.ns + "/" + kk.name
 		switch {
 		case spec.Path == "":
 		case !safe(spec.Path):
@@ -558,7 +556,7 @@ func (k *kube) resolveKustomizationTopology(ctx context.Context, pods []podRef) 
 				if !safe(d.Name) || !safe(d.Namespace) {
 					continue
 				}
-				if d.Namespace != "" && d.Namespace != ns {
+				if d.Namespace != "" && d.Namespace != kk.ns {
 					deps = append(deps, d.Namespace+"/"+d.Name)
 				} else {
 					deps = append(deps, d.Name)
