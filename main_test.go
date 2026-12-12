@@ -740,3 +740,249 @@ func TestProcessReadsEachNamespaceOncePerFlush(t *testing.T) {
 		t.Errorf("node list read %d times, want 1 per flush", got)
 	}
 }
+
+// prArmTriage is the model verdict the PR-arm tests use: fix_location=git
+// with confidence=high makes a group both actionable and eligible for the
+// PR write arm.
+const prArmTriage = `{"narrative":"The web deployment cannot start.","fix_location":"git","what_to_change":"apps/web/deploy.yaml","confidence":"high"}`
+
+// prArmModelServer answers every model call with prArmTriage, so the groups
+// under test reach the PR arm instead of being skipped as ineligible.
+func prArmModelServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{"message": map[string]string{"content": prArmTriage}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal model reply: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// prArmConfig wires a Config to the local sinks the PR-arm tests drive.
+func prArmConfig(discordURL, modelURL string) *Config {
+	return &Config{
+		DiscordURL:     discordURL,
+		GitHubRepo:     "owner/repo",
+		GitHubToken:    "tok",
+		GitHubPR:       &PRConfig{OptIn: true, Allowlist: []string{"apps/web"}, DailyCap: 5},
+		LiteLLMURL:     modelURL,
+		LiteLLMKey:     "test-key",
+		Model:          "m",
+		APIFormat:      "openai",
+		NarrateTimeout: 5 * time.Second,
+	}
+}
+
+// digestSink records the digests a fake Discord endpoint received, in order.
+type digestSink struct {
+	mu       sync.Mutex
+	titles   []string
+	severity []string
+}
+
+func (s *digestSink) add(title, severity string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.titles = append(s.titles, title)
+	s.severity = append(s.severity, severity)
+}
+
+func (s *digestSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.severity)
+}
+
+func (s *digestSink) snapshot() (titles, severities []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.titles...), append([]string(nil), s.severity...)
+}
+
+// footerSeverity pulls the severity out of a digest footer
+// ("key · severity · seen"), ignoring a cluster prefix.
+func footerSeverity(footer string) string {
+	for _, part := range strings.Split(footer, "·") {
+		switch strings.TrimSpace(part) {
+		case "critical", "warning", "info":
+			return strings.TrimSpace(part)
+		}
+	}
+	return ""
+}
+
+// TestProcessPRArmDoesNotDelayDigests is the regression test for issue #418:
+// the opt-in PR write arm must never sit on the digest critical path. The
+// forge's PR endpoint stalls here, and the assertion is the state of the
+// digest channel at the moment the PR request arrived — both digests must
+// already be out, critical first. A PR write inline in Deliver would arrive
+// after the first digest only.
+func TestProcessPRArmDoesNotDelayDigests(t *testing.T) {
+	modelSrv := prArmModelServer(t)
+
+	digests := &digestSink{}
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Embeds []discordEmbed `json:"embeds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		title, severity := "", ""
+		if len(body.Embeds) > 0 {
+			title = body.Embeds[0].Title
+			severity = footerSeverity(body.Embeds[0].Footer.Text)
+		}
+		digests.add(title, severity)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(discordSrv.Close)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	pullSeen := make(chan struct{}, 1)
+	var (
+		mu             sync.Mutex
+		pullHits       int
+		digestAtPull   int
+		titleAtPull    []string
+		severityAtPull []string
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pulls") {
+			mu.Lock()
+			pullHits++
+			if pullHits == 1 {
+				digestAtPull = digests.count()
+				titleAtPull, severityAtPull = digests.snapshot()
+			}
+			mu.Unlock()
+			select {
+			case pullSeen <- struct{}{}:
+			default:
+			}
+			<-release
+			http.Error(w, "stalled", http.StatusInternalServerError)
+			return
+		}
+		// Every other path fails fast, so the issue mirror inside Deliver
+		// errors out and its error is swallowed there.
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(ghSrv.Close)
+	// Cleanups run LIFO, so the stalled handler is released before the
+	// server it is parked on is closed.
+	t.Cleanup(unblock)
+
+	orig := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = orig })
+	newGitHubClient = func(*Config) *gitHubClient {
+		return &gitHubClient{token: "tok", repo: "owner/repo", hc: ghSrv.Client(), apiURL: ghSrv.URL}
+	}
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	now := time.Now()
+	alerts := []Alert{
+		{Status: "firing", Fingerprint: "fp-critical", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}},
+		{Status: "firing", Fingerprint: "fp-warning", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "DiskFilling", "namespace": "db", "severity": "warning"}},
+	}
+
+	pending := process(context.Background(), cfg, alerts, nil, hist, &recent{}, nil)
+	if len(pending) != 2 {
+		t.Fatalf("delivered reports = %d, want 2", len(pending))
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deliverPulls(context.Background(), cfg, pending)
+	}()
+
+	select {
+	case <-pullSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the PR arm never reached the forge")
+	}
+
+	mu.Lock()
+	gotCount, gotTitles, gotSeverity := digestAtPull, titleAtPull, severityAtPull
+	mu.Unlock()
+	if gotCount != 2 {
+		t.Fatalf("digests posted when the PR request arrived = %d, want 2: the PR arm delayed a digest", gotCount)
+	}
+	if len(gotSeverity) != 2 || gotSeverity[0] != "critical" || gotSeverity[1] != "warning" {
+		t.Fatalf("digest severities = %v, want [critical warning]", gotSeverity)
+	}
+	if len(gotTitles) != 2 || !strings.Contains(gotTitles[0], "WebDown") || !strings.Contains(gotTitles[1], "DiskFilling") {
+		t.Fatalf("digest titles = %v, want the critical alert first", gotTitles)
+	}
+
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the PR arm did not return after the stall was released")
+	}
+}
+
+// TestPRArmSkipsGroupWhoseDigestFailed pins the eligibility rule: only a
+// group whose digest was delivered may reach the PR arm, so a digest the
+// operator never received cannot produce a pull request.
+func TestPRArmSkipsGroupWhoseDigestFailed(t *testing.T) {
+	modelSrv := prArmModelServer(t)
+
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "channel refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(discordSrv.Close)
+
+	var mu sync.Mutex
+	pullHits := 0
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pulls") {
+			mu.Lock()
+			pullHits++
+			mu.Unlock()
+		}
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	orig := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = orig })
+	newGitHubClient = func(*Config) *gitHubClient {
+		return &gitHubClient{token: "tok", repo: "owner/repo", hc: ghSrv.Client(), apiURL: ghSrv.URL}
+	}
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	alerts := []Alert{{Status: "firing", Fingerprint: "fp-failed", StartsAt: time.Now().Add(-time.Minute),
+		Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}}}
+
+	pending := process(context.Background(), cfg, alerts, nil, hist, &recent{}, nil)
+	if len(pending) != 0 {
+		t.Fatalf("reports handed to the PR arm = %d, want 0 when the digest failed", len(pending))
+	}
+	deliverPulls(context.Background(), cfg, pending)
+
+	mu.Lock()
+	hits := pullHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("the PR arm made %d pull request(s) for a group whose digest failed", hits)
+	}
+}
