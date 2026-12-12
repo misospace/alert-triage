@@ -1655,11 +1655,20 @@ var prArmSlot = func() chan struct{} { //nolint:gochecknoglobals
 	return ch
 }()
 
+// prArmWaitBudget bounds the wait for prArmSlot. The flush loop hands the arm
+// a context that lives as long as the process, so without a bound a stalled
+// forge would let waiting goroutines — each holding a batch of reports — pile
+// up without limit. The budget is a heuristic: long enough that a normal
+// backlog drains, short enough that a wedged forge cannot squat the arm
+// forever. Giving up is logged, never silent, and never changes a recorded
+// Discord outcome. Var only so tests can shrink it.
+var prArmWaitBudget = 10 * time.Minute //nolint:gochecknoglobals
+
 // deliverPulls runs the opt-in PR write arm for the groups whose digests
 // were delivered. It is deliberately off the delivery path: a stalled forge
 // must not delay a digest, so the caller runs it once the batch's digests are
-// out. Every failure is logged and swallowed — a PR write cannot change a
-// recorded Discord outcome.
+// out. The slot wait is bounded, and every failure or give-up is logged and
+// swallowed — a PR write cannot change a recorded Discord outcome.
 func deliverPulls(ctx context.Context, cfg *Config, reports []Report) {
 	if cfg == nil || cfg.GitHubPR == nil || !cfg.GitHubPR.OptIn || len(reports) == 0 {
 		return
@@ -1668,9 +1677,16 @@ func deliverPulls(ctx context.Context, cfg *Config, reports []Report) {
 	if gh == nil {
 		return
 	}
+	waitBudget := prArmWaitBudget
+	wait := time.NewTimer(waitBudget)
+	defer wait.Stop()
 	select {
 	case <-prArmSlot:
 	case <-ctx.Done():
+		logf("github-pr: %d report(s) got no PR: %v", len(reports), ctx.Err())
+		return
+	case <-wait.C:
+		logf("github-pr: %d report(s) got no PR: the arm was still busy after %s", len(reports), waitBudget)
 		return
 	}
 	defer func() { prArmSlot <- struct{}{} }()
