@@ -487,7 +487,12 @@ func runFlushLoop(ctx context.Context, cfg *Config, buf *buffer, k *kube, hist *
 		if len(alerts) == 0 {
 			continue
 		}
-		process(ctx, cfg, alerts, k, hist, seen, prom)
+		pending := process(ctx, cfg, alerts, k, hist, seen, prom)
+		// The PR arm runs off the digest path: a stalled forge write must
+		// not delay the next batch's digests.
+		if len(pending) > 0 {
+			go deliverPulls(ctx, cfg, pending)
+		}
 	}
 }
 
@@ -515,18 +520,31 @@ func runCompactLoop(ctx context.Context, hist *History) {
 // every remaining batch. It is the SIGTERM "flush before exit" path,
 // extracted into a helper so a test can assert process runs and the
 // buffer is empty on return without driving the full signal goroutine.
+//
+// The PR arm runs once, after every batch's digests have been sent: the
+// drain context bounds it, so the optional forge write can only spend
+// leftover shutdown budget, never a digest's.
 func drainBuffer(ctx context.Context, cfg *Config, buf *buffer, k *kube, hist *History, seen *recent, prom *Prometheus) (drained int) {
+	var pending []Report
 	for {
 		alerts := buf.takeAll()
 		if len(alerts) == 0 {
-			return drained
+			break
 		}
-		process(ctx, cfg, alerts, k, hist, seen, prom)
+		pending = append(pending, process(ctx, cfg, alerts, k, hist, seen, prom)...)
 		drained += len(alerts)
 	}
+	if len(pending) > 0 {
+		deliverPulls(ctx, cfg, pending)
+	}
+	return drained
 }
 
-func process(ctx context.Context, cfg *Config, alerts []Alert, k *kube, hist *History, seen *recent, prom *Prometheus) {
+// process correlates, enriches, narrates and delivers one batch of alerts.
+// It returns the reports whose digests were delivered, so the caller can run
+// the optional PR write arm after the batch's digests are out: that arm must
+// never sit between a group and its digest.
+func process(ctx context.Context, cfg *Config, alerts []Alert, k *kube, hist *History, seen *recent, prom *Prometheus) []Report {
 	// Node attribution and every group's enrichment read the same namespace
 	// pod lists and the same node list, so serve the flush from one memo per
 	// read instead of once per group (issue #374). The memo lives on a copy
@@ -643,6 +661,9 @@ func process(ctx context.Context, cfg *Config, alerts []Alert, k *kube, hist *Hi
 
 	// Third pass: deliver in the original severity order. Reordering would
 	// invert the most-urgent-first contract that the sort above established.
+	// Only groups whose digest actually went out are handed to the PR arm.
+	var pending []Report
+	prArm := cfg.GitHubPR != nil && cfg.GitHubPR.OptIn
 	for i, g := range groups {
 		r := reports[i]
 		rec := DigestRecord{
@@ -669,11 +690,15 @@ func process(ctx context.Context, cfg *Config, alerts []Alert, k *kube, hist *Hi
 			// history.jsonl untouched so the next fire's PriorSeen is
 			// honest. See issue #102.
 			hist.Record(g.Signature(), g.Title(), rec.At)
+			if prArm {
+				pending = append(pending, r)
+			}
 		}
 		seen.add(rec)
 		log.Printf("digest %s [%s] fix=%s %s | %s", g.Key, g.Severity(),
 			orUnknown(r.Triage.FixLocation), g.Title(), oneLine(r.Narrative))
 	}
+	return pending
 }
 
 func envDefault(key, fallback string) string {

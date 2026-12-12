@@ -1576,6 +1576,9 @@ func textLen(s string) int {
 // the group signature; see issue #14. Unset env keeps the original chat-only
 // behaviour. The caller's context bounds the in-flight POST so a SIGTERM
 // drain can cancel it instead of waiting out the 20s client timeout.
+//
+// The PR write arm is not here: it runs off the delivery path (deliverPulls)
+// so a slow forge can never sit between a group and its digest.
 func Deliver(ctx context.Context, cfg *Config, r Report) error {
 	if cfg.DiscordURL == "" {
 		return fmt.Errorf("no discord webhook configured")
@@ -1637,25 +1640,78 @@ func Deliver(ctx context.Context, cfg *Config, r Report) error {
 		return fmt.Errorf("discord: %s", resp.Status)
 	}
 
-	// PR write arm (issue #36). Runs only after the digest has shipped: the
-	// digest is the primary, time-critical output, so an opt-in GitHub write
-	// (many sequential API calls) must not sit on its critical path or delay
-	// the next digest in the sequential delivery loop. A failure here — a
-	// revoked token, a timeout, a 4xx/5xx — is logged and degrades to
-	// proposal-only; the error is swallowed so it can never fail a delivery
-	// that already succeeded.
-	if cfg.GitHubPR != nil && cfg.GitHubPR.OptIn && gh != nil && prEligible(r.Triage) {
-		prCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if _, err := deliverPull(prCtx, gh, cfg.GitHubPR, r); err != nil {
-			logf("github-pr: %v", err)
-		}
-		cancel()
-	}
-
 	// Stamp the gauge only on a fully successful delivery; a 5xx from the
 	// channel must not roll the freshness clock forward.
 	metrics.markFlushed()
 	return nil
+}
+
+// prArmSlot serialises the PR write arm across callers: two flushes must
+// never write to the forge at the same time. It starts filled, so a caller
+// takes the token to acquire the arm and puts it back when it is done.
+var prArmSlot = func() chan struct{} { //nolint:gochecknoglobals
+	ch := make(chan struct{}, 1)
+	ch <- struct{}{}
+	return ch
+}()
+
+// prArmWaitBudget bounds the wait for prArmSlot. The flush loop hands the arm
+// a context that lives as long as the process, so without a bound a stalled
+// forge would let waiting goroutines — each holding a batch of reports — pile
+// up without limit. The budget is a heuristic: long enough that a normal
+// backlog drains, short enough that a wedged forge cannot squat the arm
+// forever. Giving up is logged, never silent, and never changes a recorded
+// Discord outcome. Var only so tests can shrink it.
+var prArmWaitBudget = 10 * time.Minute //nolint:gochecknoglobals
+
+// deliverPulls runs the opt-in PR write arm for the groups whose digests
+// were delivered. It is deliberately off the delivery path: a stalled forge
+// must not delay a digest, so the caller runs it once the batch's digests are
+// out. The slot wait is bounded, and every failure or give-up is logged and
+// swallowed — a PR write cannot change a recorded Discord outcome.
+func deliverPulls(ctx context.Context, cfg *Config, reports []Report) {
+	if cfg == nil || cfg.GitHubPR == nil || !cfg.GitHubPR.OptIn || len(reports) == 0 {
+		return
+	}
+	gh := newGitHubClient(cfg)
+	if gh == nil {
+		return
+	}
+	waitBudget := prArmWaitBudget
+	wait := time.NewTimer(waitBudget)
+	defer wait.Stop()
+	select {
+	case <-prArmSlot:
+	case <-ctx.Done():
+		logf("github-pr: %d report(s) got no PR: %v", len(reports), ctx.Err())
+		return
+	case <-wait.C:
+		logf("github-pr: %d report(s) got no PR: the arm was still busy after %s", len(reports), waitBudget)
+		return
+	}
+	defer func() { prArmSlot <- struct{}{} }()
+	for _, r := range reports {
+		if !prEligible(r.Triage) {
+			continue
+		}
+		if err := deliverOnePull(ctx, gh, cfg.GitHubPR, r); err != nil {
+			logf("github-pr: %v", err)
+		}
+	}
+}
+
+// deliverOnePull runs one PR write on its own budget. The panic guard keeps a
+// bug in the optional arm from taking the process down with it.
+func deliverOnePull(ctx context.Context, gh *gitHubClient, prcfg *PRConfig, r Report) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic: %v", rec)
+		}
+	}()
+	prCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err = deliverPull(prCtx, gh, prcfg, r)
+	return err
 }
 
 // firstExpression returns the PromQL/LogQL expression the group was firing

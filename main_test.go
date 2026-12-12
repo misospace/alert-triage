@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -738,5 +740,620 @@ func TestProcessReadsEachNamespaceOncePerFlush(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&nodeHits); got != 1 {
 		t.Errorf("node list read %d times, want 1 per flush", got)
+	}
+}
+
+// prArmTriage is the model verdict the PR-arm tests use: fix_location=git
+// with confidence=high makes a group both actionable and eligible for the
+// PR write arm.
+const prArmTriage = `{"narrative":"The web deployment cannot start.","fix_location":"git","what_to_change":"apps/web/deploy.yaml","confidence":"high"}`
+
+// prArmModelServer answers every model call with prArmTriage, so the groups
+// under test reach the PR arm instead of being skipped as ineligible.
+func prArmModelServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{"message": map[string]string{"content": prArmTriage}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal model reply: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// prArmConfig wires a Config to the local sinks the PR-arm tests drive.
+func prArmConfig(discordURL, modelURL string) *Config {
+	return &Config{
+		DiscordURL:     discordURL,
+		GitHubRepo:     "owner/repo",
+		GitHubToken:    "tok",
+		GitHubPR:       &PRConfig{OptIn: true, Allowlist: []string{"apps/web"}, DailyCap: 5},
+		LiteLLMURL:     modelURL,
+		LiteLLMKey:     "test-key",
+		Model:          "m",
+		APIFormat:      "openai",
+		NarrateTimeout: 5 * time.Second,
+	}
+}
+
+// digestSink records the digests a fake Discord endpoint received, in order.
+type digestSink struct {
+	mu       sync.Mutex
+	titles   []string
+	severity []string
+}
+
+func (s *digestSink) add(title, severity string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.titles = append(s.titles, title)
+	s.severity = append(s.severity, severity)
+}
+
+func (s *digestSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.severity)
+}
+
+func (s *digestSink) snapshot() (titles, severities []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.titles...), append([]string(nil), s.severity...)
+}
+
+// footerSeverity pulls the severity out of a digest footer
+// ("key · severity · seen"), ignoring a cluster prefix.
+func footerSeverity(footer string) string {
+	for _, part := range strings.Split(footer, "·") {
+		switch strings.TrimSpace(part) {
+		case "critical", "warning", "info":
+			return strings.TrimSpace(part)
+		}
+	}
+	return ""
+}
+
+// TestProcessPRArmDoesNotDelayDigests is the regression test for issue #418:
+// the opt-in PR write arm must never sit on the digest critical path. The
+// forge's PR endpoint stalls here, and the assertion is the state of the
+// digest channel at the moment the PR request arrived — both digests must
+// already be out, critical first. A PR write inline in Deliver would arrive
+// after the first digest only.
+func TestProcessPRArmDoesNotDelayDigests(t *testing.T) {
+	modelSrv := prArmModelServer(t)
+
+	digests := &digestSink{}
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Embeds []discordEmbed `json:"embeds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		title, severity := "", ""
+		if len(body.Embeds) > 0 {
+			title = body.Embeds[0].Title
+			severity = footerSeverity(body.Embeds[0].Footer.Text)
+		}
+		digests.add(title, severity)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(discordSrv.Close)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	pullSeen := make(chan struct{}, 1)
+	var (
+		mu             sync.Mutex
+		pullHits       int
+		digestAtPull   int
+		titleAtPull    []string
+		severityAtPull []string
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pulls") {
+			mu.Lock()
+			pullHits++
+			if pullHits == 1 {
+				digestAtPull = digests.count()
+				titleAtPull, severityAtPull = digests.snapshot()
+			}
+			mu.Unlock()
+			select {
+			case pullSeen <- struct{}{}:
+			default:
+			}
+			<-release
+			http.Error(w, "stalled", http.StatusInternalServerError)
+			return
+		}
+		// Every other path fails fast, so the issue mirror inside Deliver
+		// errors out and its error is swallowed there.
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(ghSrv.Close)
+	// Cleanups run LIFO, so the stalled handler is released before the
+	// server it is parked on is closed.
+	t.Cleanup(unblock)
+
+	orig := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = orig })
+	newGitHubClient = func(*Config) *gitHubClient {
+		return &gitHubClient{token: "tok", repo: "owner/repo", hc: ghSrv.Client(), apiURL: ghSrv.URL}
+	}
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	now := time.Now()
+	alerts := []Alert{
+		{Status: "firing", Fingerprint: "fp-critical", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}},
+		{Status: "firing", Fingerprint: "fp-warning", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "DiskFilling", "namespace": "db", "severity": "warning"}},
+	}
+
+	pending := process(context.Background(), cfg, alerts, nil, hist, &recent{}, nil)
+	if len(pending) != 2 {
+		t.Fatalf("delivered reports = %d, want 2", len(pending))
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deliverPulls(context.Background(), cfg, pending)
+	}()
+
+	select {
+	case <-pullSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the PR arm never reached the forge")
+	}
+
+	mu.Lock()
+	gotCount, gotTitles, gotSeverity := digestAtPull, titleAtPull, severityAtPull
+	mu.Unlock()
+	if gotCount != 2 {
+		t.Fatalf("digests posted when the PR request arrived = %d, want 2: the PR arm delayed a digest", gotCount)
+	}
+	if len(gotSeverity) != 2 || gotSeverity[0] != "critical" || gotSeverity[1] != "warning" {
+		t.Fatalf("digest severities = %v, want [critical warning]", gotSeverity)
+	}
+	if len(gotTitles) != 2 || !strings.Contains(gotTitles[0], "WebDown") || !strings.Contains(gotTitles[1], "DiskFilling") {
+		t.Fatalf("digest titles = %v, want the critical alert first", gotTitles)
+	}
+
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the PR arm did not return after the stall was released")
+	}
+}
+
+// TestPRArmSkipsGroupWhoseDigestFailed pins the eligibility rule: only a
+// group whose digest was delivered may reach the PR arm, so a digest the
+// operator never received cannot produce a pull request.
+func TestPRArmSkipsGroupWhoseDigestFailed(t *testing.T) {
+	modelSrv := prArmModelServer(t)
+
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "channel refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(discordSrv.Close)
+
+	var mu sync.Mutex
+	pullHits := 0
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pulls") {
+			mu.Lock()
+			pullHits++
+			mu.Unlock()
+		}
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	orig := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = orig })
+	newGitHubClient = func(*Config) *gitHubClient {
+		return &gitHubClient{token: "tok", repo: "owner/repo", hc: ghSrv.Client(), apiURL: ghSrv.URL}
+	}
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	alerts := []Alert{{Status: "firing", Fingerprint: "fp-failed", StartsAt: time.Now().Add(-time.Minute),
+		Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}}}
+
+	pending := process(context.Background(), cfg, alerts, nil, hist, &recent{}, nil)
+	if len(pending) != 0 {
+		t.Fatalf("reports handed to the PR arm = %d, want 0 when the digest failed", len(pending))
+	}
+	deliverPulls(context.Background(), cfg, pending)
+
+	mu.Lock()
+	hits := pullHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("the PR arm made %d pull request(s) for a group whose digest failed", hits)
+	}
+}
+
+// prArmEligibleReport builds a Report the PR write arm will act on without
+// running the whole pipeline: fix_location=git with confidence=high clears
+// prEligible, and the path sits under prArmConfig's allowlist, so deliverPull
+// reaches the forge's open-PR scan. sig only needs to be distinct per caller.
+func prArmEligibleReport(cfg *Config, sig string) Report {
+	return Report{
+		Cfg: cfg,
+		Group: Group{
+			Key:     sig,
+			Cluster: "default",
+			Alerts: []Alert{{Status: "firing", Fingerprint: "fp-" + sig,
+				Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}}},
+		},
+		Triage: Triage{
+			Narrative:    "The web deployment cannot start.",
+			FixLocation:  "git",
+			WhatToChange: "apps/web/deploy.yaml",
+			Confidence:   "high",
+		},
+	}
+}
+
+// prArmForge is a fake forge for the PR write arm. Its first /pulls request
+// signals firstSeen, optionally records how many digests were already out into
+// seen, then stalls on a gate — mirroring a wedged forge; later PR writes are
+// served at once. It tracks the peak number of /pulls requests in flight so a
+// test can prove the arm never writes to the forge concurrently. digests and
+// seen may be nil when a test only cares about serialization.
+type prArmForge struct {
+	srv       *httptest.Server
+	digests   *digestSink
+	seen      chan int
+	gate      chan struct{}
+	firstSeen chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	hits      int
+	inFlight  int
+	maxFlight int
+}
+
+func newPRArmForge(t *testing.T, digests *digestSink, seen chan int) *prArmForge {
+	t.Helper()
+	f := &prArmForge{
+		digests:   digests,
+		seen:      seen,
+		gate:      make(chan struct{}),
+		firstSeen: make(chan struct{}, 1),
+	}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/pulls") {
+			http.Error(w, "forge refused", http.StatusInternalServerError)
+			return
+		}
+		f.mu.Lock()
+		f.hits++
+		f.inFlight++
+		if f.inFlight > f.maxFlight {
+			f.maxFlight = f.inFlight
+		}
+		first := f.hits == 1
+		f.mu.Unlock()
+		if first {
+			if f.digests != nil && f.seen != nil {
+				f.seen <- f.digests.count()
+			}
+			select {
+			case f.firstSeen <- struct{}{}:
+			default:
+			}
+			<-f.gate
+		}
+		f.mu.Lock()
+		f.inFlight--
+		f.mu.Unlock()
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(f.srv.Close)
+	t.Cleanup(f.unblock)
+	return f
+}
+
+func (f *prArmForge) unblock() { f.once.Do(func() { close(f.gate) }) }
+
+func (f *prArmForge) peak() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxFlight
+}
+
+func (f *prArmForge) pullHits() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hits
+}
+
+// stubPRArmForge points newGitHubClient at a fake forge for the duration of
+// the test.
+func stubPRArmForge(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	orig := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = orig })
+	newGitHubClient = func(*Config) *gitHubClient {
+		return &gitHubClient{token: "tok", repo: "owner/repo", hc: srv.Client(), apiURL: srv.URL}
+	}
+}
+
+// prArmDigestServer is a fake Discord that records each digest's title and
+// severity in arrival order.
+func prArmDigestServer(t *testing.T) (*httptest.Server, *digestSink) {
+	t.Helper()
+	sink := &digestSink{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Embeds []discordEmbed `json:"embeds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		title, severity := "", ""
+		if len(body.Embeds) > 0 {
+			title = body.Embeds[0].Title
+			severity = footerSeverity(body.Embeds[0].Footer.Text)
+		}
+		sink.add(title, severity)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, sink
+}
+
+// TestPRArmSlotSerializesConcurrentWriters pins prArmSlot's mutual exclusion:
+// two deliverPulls callers overlapping in time must never have two PR writes
+// in flight at the forge at once. The first writer stalls on the forge while
+// holding the slot; the second waits for the slot; only when the stall lifts
+// does the second reach the forge, alone.
+func TestPRArmSlotSerializesConcurrentWriters(t *testing.T) {
+	forge := newPRArmForge(t, nil, nil)
+	stubPRArmForge(t, forge.srv)
+
+	cfg := prArmConfig("", "")
+	r1 := prArmEligibleReport(cfg, "sig-one")
+	r2 := prArmEligibleReport(cfg, "sig-two")
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		deliverPulls(context.Background(), cfg, []Report{r1})
+	}()
+	// r1 now holds the slot and is parked on the forge gate.
+	select {
+	case <-forge.firstSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first PR writer never reached the forge")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		deliverPulls(context.Background(), cfg, []Report{r2})
+	}()
+	// Give r2 a chance to reach the slot. With the slot it blocks here; the
+	// forge would otherwise see it overlap r1.
+	time.Sleep(100 * time.Millisecond)
+	if got := forge.pullHits(); got != 1 {
+		t.Fatalf("PR requests at the forge while r1 holds the slot = %d, want 1: r2 wrote without the slot", got)
+	}
+
+	forge.unblock()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent PR writers did not finish")
+	}
+	if got := forge.peak(); got != 1 {
+		t.Fatalf("peak concurrent PR writes at the forge = %d, want 1", got)
+	}
+}
+
+// TestPRArmGivesUpOnBusySlot pins both give-up paths of the bounded slot wait
+// added for the review: a caller whose wait outlives prArmWaitBudget, and one
+// whose context is spent (the SIGTERM drain), must log that its reports got no
+// PR and must never reach the forge. Without the bound a stalled forge would
+// pile up waiting goroutines; without the log the drained groups would lose
+// their PRs silently.
+func TestPRArmGivesUpOnBusySlot(t *testing.T) {
+	// Hold the slot so deliverPulls can only give up.
+	select {
+	case <-prArmSlot:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prArmSlot was not available at the start of the test")
+	}
+	t.Cleanup(func() {
+		select {
+		case prArmSlot <- struct{}{}:
+		default:
+		}
+	})
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	prevBudget := prArmWaitBudget
+	prArmWaitBudget = 20 * time.Millisecond
+	t.Cleanup(func() { prArmWaitBudget = prevBudget })
+
+	var forgeHits int64
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt64(&forgeHits, 1)
+		http.Error(w, "forge refused", http.StatusInternalServerError)
+	}))
+	t.Cleanup(ghSrv.Close)
+	stubPRArmForge(t, ghSrv)
+
+	cfg := prArmConfig("", "")
+	report := prArmEligibleReport(cfg, "sig-give-up")
+
+	giveUp := func(name string, ctx context.Context) {
+		t.Run(name, func(t *testing.T) {
+			logBuf.Reset()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				deliverPulls(ctx, cfg, []Report{report})
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("deliverPulls did not give up on the busy slot")
+			}
+			if !strings.Contains(logBuf.String(), "got no PR") {
+				t.Fatalf("expected a give-up log, got %q", logBuf.String())
+			}
+			if got := atomic.LoadInt64(&forgeHits); got != 0 {
+				t.Fatalf("deliverPulls reached the forge %d time(s) despite the busy slot", got)
+			}
+		})
+	}
+
+	giveUp("wait budget", context.Background())
+
+	spentCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	giveUp("context done", spentCtx)
+}
+
+// TestDrainBufferPRArmRunsAfterDigests drives the drain path's production call
+// site: drainBuffer aggregates the batches' delivered reports and runs the PR
+// arm once, after every digest is out. The forge stalls on the first PR write
+// and records the digest channel when it arrives, so both digests must already
+// be delivered — the arm cannot sit between a group and its digest.
+func TestDrainBufferPRArmRunsAfterDigests(t *testing.T) {
+	discordSrv, digests := prArmDigestServer(t)
+	modelSrv := prArmModelServer(t)
+
+	digestAtPull := make(chan int, 1)
+	forge := newPRArmForge(t, digests, digestAtPull)
+	stubPRArmForge(t, forge.srv)
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	now := time.Now()
+	buf := &buffer{max: 100}
+	buf.add([]Alert{
+		{Status: "firing", Fingerprint: "fp-critical", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}},
+		{Status: "firing", Fingerprint: "fp-warning", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "DiskFilling", "namespace": "db", "severity": "warning"}},
+	})
+
+	drainedCh := make(chan int, 1)
+	go func() {
+		drainedCh <- drainBuffer(context.Background(), cfg, buf, nil, hist, &recent{max: 20}, nil)
+	}()
+
+	select {
+	case got := <-digestAtPull:
+		if got != 2 {
+			t.Fatalf("digests posted when the PR request arrived = %d, want 2: drainBuffer's PR arm delayed a digest", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the PR arm never reached the forge via drainBuffer")
+	}
+
+	forge.unblock()
+	select {
+	case drained := <-drainedCh:
+		if drained != 2 {
+			t.Fatalf("drainBuffer drained %d alerts, want 2", drained)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("drainBuffer did not return after the stall was released")
+	}
+}
+
+// TestRunFlushLoopPRArmRunsAfterDigests drives the flush loop's production
+// call site: runFlushLoop hands each batch's delivered reports to a background
+// deliverPulls. The forge stalls on the first PR write and records the digest
+// channel when it arrives, so both digests must already be out — the arm runs
+// off the digest path, not inline in it.
+func TestRunFlushLoopPRArmRunsAfterDigests(t *testing.T) {
+	discordSrv, digests := prArmDigestServer(t)
+	modelSrv := prArmModelServer(t)
+
+	digestAtPull := make(chan int, 1)
+	forge := newPRArmForge(t, digests, digestAtPull)
+	stubPRArmForge(t, forge.srv)
+
+	cfg := prArmConfig(discordSrv.URL, modelSrv.URL)
+	cfg.FlushDelay = 20 * time.Millisecond
+	cfg.MaxWindow = time.Second
+	hist, err := NewHistory(t.TempDir()+"/history.json", time.Hour)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	now := time.Now()
+	buf := &buffer{max: 100}
+	buf.add([]Alert{
+		{Status: "firing", Fingerprint: "fp-critical", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "WebDown", "namespace": "apps", "severity": "critical"}},
+		{Status: "firing", Fingerprint: "fp-warning", StartsAt: now.Add(-5 * time.Minute),
+			Labels: map[string]string{"alertname": "DiskFilling", "namespace": "db", "severity": "warning"}},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	seen := &recent{max: 20}
+	done := make(chan struct{})
+	go func() {
+		runFlushLoop(ctx, cfg, buf, nil, hist, seen, nil)
+		close(done)
+	}()
+
+	select {
+	case got := <-digestAtPull:
+		if got != 2 {
+			t.Fatalf("digests posted when the PR request arrived = %d, want 2: runFlushLoop's PR arm delayed a digest", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the PR arm never reached the forge via runFlushLoop")
+	}
+
+	// Cancel the loop; the background deliverPulls is bounded by this context
+	// and releases prArmSlot. Wait for the slot so its token cannot leak into
+	// the next test.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runFlushLoop did not exit after cancel")
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case <-prArmSlot:
+			prArmSlot <- struct{}{}
+			return
+		case <-deadline:
+			t.Fatal("the background PR arm never released prArmSlot")
+		}
 	}
 }
