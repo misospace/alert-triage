@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -296,17 +297,64 @@ func (h *History) appendLine(s sighting) {
 	}
 	h.fileMu.Lock()
 	defer h.fileMu.Unlock()
-	f, err := os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	// O_RDWR so the tail check can read the last byte. A write-only history
+	// file (e.g. mode 0o200) fails that open, so fall back to O_WRONLY and
+	// append without the check rather than stop persisting history.
+	f, err := os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
+	checkTail := true
 	if err != nil {
-		logf("history: append failed: %v", err)
-		return
+		f, err = os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		checkTail = false
+		if err != nil {
+			logf("history: append failed: %v", err)
+			return
+		}
+		logf("history: history file is not readable, appending without tail check")
 	}
 	defer f.Close()
-	if err := json.NewEncoder(f).Encode(s); err != nil {
+	needNewline := false
+	if checkTail {
+		needNewline, err = tailUnterminated(f)
+		if err != nil {
+			logf("history: tail check failed, skipping append: %v", err)
+			return
+		}
+	}
+	// Terminator and record share one write so a crash between them cannot
+	// leave a bare-newline tail.
+	var buf bytes.Buffer
+	if needNewline {
+		buf.WriteByte('\n')
+	}
+	if err := json.NewEncoder(&buf).Encode(s); err != nil {
 		logf("history: encode failed: %v", err)
 		return
 	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		logf("history: append failed: %v", err)
+		return
+	}
 	h.lastAppendedSeq = s.seq
+}
+
+// tailUnterminated reports whether a non-empty file's final byte is not a
+// newline. An unterminated tail — a complete final record missing its newline,
+// or a partial record from a kill mid-write — would fuse the next record onto
+// the same JSONL line and drop both on the next load, so appendLine prepends a
+// newline before writing. Empty and already-terminated files need no newline.
+func tailUnterminated(f *os.File) (bool, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if st.Size() == 0 {
+		return false, nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], st.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }
 
 // compactRewriteDelay is a hook tests use to slow the temp-file write
