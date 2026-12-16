@@ -571,6 +571,10 @@ type Enrichment struct {
 	// does not silently mislabel a one-shot Job's current log as a previous
 	// one. Keys match PodLogs.
 	PodLogProvenance map[string]podLogProvenance
+	// PodLogsOmitted counts the eligible pods whose log fetch the per-group
+	// cap dropped, so the un-fetched candidates are a stated count rather
+	// than a silent gap (issue #423).
+	PodLogsOmitted int
 	// ContainerDiagnostics are the structured readings this service made
 	// itself about the containers of the pods above: the exit code,
 	// termination reason and finish time of the failed container run.
@@ -773,6 +777,11 @@ type Enrichment struct {
 // but listing the whole namespace is exactly the namespace dump this evidence
 // is meant to avoid.
 const sameClaimSibMax = 3
+
+// maxPodLogFetches bounds the log GETs one group may issue, matching the cap
+// the unhealthy-pod display lists carry; resolved subjects rank ahead of
+// context pods when it bites (issue #423).
+const maxPodLogFetches = 8
 
 // identityFields renders a declared identity as the key=value list the prompt
 // and evidence use, preserving "unset" for fields neither the pod nor the
@@ -1420,6 +1429,19 @@ func (k *kube) Enrich(ctx context.Context, g Group, window time.Duration, cfg *C
 	e.ContainerTerminationMessages = capList(dedupe(e.ContainerTerminationMessages), 8)
 	e.SubjectContainerTerminationMessages = capList(dedupe(e.SubjectContainerTerminationMessages), 8)
 	e.ContextContainerTerminationMessages = capList(dedupe(e.ContextContainerTerminationMessages), 8)
+	// The log fetches must carry the same cap the display lists do, or a
+	// group spanning many namespaces exceeds the per-group log budget.
+	// Subjects rank first across namespaces, so a subject in a later
+	// namespace still gets its log; what the cap drops is counted, not
+	// silent (issue #423).
+	sort.SliceStable(podLogSpecs, func(i, j int) bool {
+		return targetPods[podLogSpecs[i].Namespace+"/"+podLogSpecs[i].Name] &&
+			!targetPods[podLogSpecs[j].Namespace+"/"+podLogSpecs[j].Name]
+	})
+	if len(podLogSpecs) > maxPodLogFetches {
+		e.PodLogsOmitted = len(podLogSpecs) - maxPodLogFetches
+		podLogSpecs = podLogSpecs[:maxPodLogFetches]
+	}
 	// The per-pod concurrency lives on the stack, not on *kube: the SIGTERM
 	// shutdown path calls drainBuffer while runFlushLoop's canceled process
 	// may still be unwinding, and both paths run Enrich on the same *kube.

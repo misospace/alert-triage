@@ -2650,6 +2650,102 @@ func TestEnrich_logFailureIsNonFatal(t *testing.T) {
 	}
 }
 
+// Issue #423: the per-group cap bounds the total log fetches at maxPodLogFetches
+// even when more pods are eligible, and a resolved subject outranks context
+// pods no matter which namespace it lives in.
+func TestEnrich_podLogFetchCapPrefersSubjectsAcrossNamespaces(t *testing.T) {
+	logCh := make(chan string, 32)
+	const crashPod = `{"metadata":{"name":"%[1]s","namespace":"%[2]s"},
+		"status":{"phase":"Running",
+			"containerStatuses":[
+				{"name":"app","ready":false,"restartCount":0,
+				 "state":{"terminated":{"exitCode":1,"reason":"Error",
+					"message":"boom","finishedAt":"2026-01-02T03:04:05Z"}}}]}}`
+	var ns1, ns2 []string
+	for i := 0; i < 7; i++ {
+		ns1 = append(ns1, fmt.Sprintf(crashPod, fmt.Sprintf("ctx-%d", i), "ns1"))
+	}
+	ns2 = append(ns2, fmt.Sprintf(crashPod, "ctx-7", "ns2"), fmt.Sprintf(crashPod, "ctx-8", "ns2"))
+	// The subject is a multi-container pod: the log must still name the
+	// failing container and its previous stream once the cap keeps it.
+	subject := `{"metadata":{"name":"subject-1","namespace":"ns2"},
+		"status":{"phase":"Running",
+			"containerStatuses":[
+				{"name":"main","ready":true,"restartCount":0,
+				 "state":{"running":{"startedAt":"2026-01-02T03:00:00Z"}}},
+				{"name":"app","ready":false,"restartCount":3,
+				 "state":{"waiting":{"reason":"CrashLoopBackOff"}},
+				 "lastState":{"terminated":{"exitCode":1,"reason":"Error",
+					"message":"panic: nil","finishedAt":"2026-01-02T03:04:05Z"}}}]}}`
+	podsNS1 := `{"items":[` + strings.Join(ns1, ",") + `]}`
+	podsNS2 := `{"items":[` + strings.Join(append([]string{subject}, ns2...), ",") + `]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/log"):
+			select {
+			case logCh <- r.URL.Path + "?" + r.URL.RawQuery:
+			default:
+			}
+			_, _ = io.WriteString(w, "log line\n")
+		case strings.HasSuffix(r.URL.Path, "/pods"):
+			if strings.Contains(r.URL.Path, "/namespaces/ns1/") {
+				_, _ = io.WriteString(w, podsNS1)
+			} else {
+				_, _ = io.WriteString(w, podsNS2)
+			}
+		default:
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		}
+	}))
+	defer srv.Close()
+
+	k := &kube{base: srv.URL, hc: srv.Client()}
+	g := Group{
+		Alerts: []Alert{{Status: "firing", Labels: map[string]string{
+			"alertname": "KubePodRestart", "namespace": "ns2", "pod": "subject-1",
+		}}},
+		Namespaces: []string{"ns1", "ns2"},
+	}
+	en := k.Enrich(context.Background(), g, time.Hour, &Config{}, nil)
+
+	// Enrich has returned, so every fetch goroutine is done and the channel
+	// holds the full set of log requests.
+	close(logCh)
+	var reqs []string
+	for q := range logCh {
+		reqs = append(reqs, q)
+	}
+	if len(reqs) != maxPodLogFetches {
+		t.Fatalf("expected %d log fetches at the per-group cap, got %d: %v", maxPodLogFetches, len(reqs), reqs)
+	}
+	subjectReq := ""
+	for _, q := range reqs {
+		if strings.Contains(q, "/namespaces/ns2/pods/subject-1/log") {
+			subjectReq = q
+		}
+		if strings.Contains(q, "ctx-7") || strings.Contains(q, "ctx-8") {
+			t.Errorf("omitted candidate must not be fetched: %s", q)
+		}
+	}
+	if subjectReq == "" {
+		t.Fatalf("the resolved subject in the later namespace must keep its log fetch: %v", reqs)
+	}
+	if q := subjectReq[strings.Index(subjectReq, "?")+1:]; !strings.Contains(q, "container=app") || queryPrevious(q) != "true" {
+		t.Errorf("kept subject log must use the failing container and previous stream, got: %s", subjectReq)
+	}
+	if en.PodLogsOmitted != 2 {
+		t.Errorf("PodLogsOmitted = %d, want 2 (ctx-7 and ctx-8 dropped by the cap)", en.PodLogsOmitted)
+	}
+	if len(en.PodLogs) != maxPodLogFetches {
+		t.Errorf("PodLogs holds %d entries, want %d", len(en.PodLogs), maxPodLogFetches)
+	}
+	if _, ok := en.SubjectPodLogs["ns2/subject-1"]; !ok {
+		t.Errorf("the kept subject log must land in SubjectPodLogs, got: %v", en.SubjectPodLogs)
+	}
+}
+
 // newEnrichTestServer is a helper that serves the pods listing for the
 // group's namespaces and the pod log endpoint (the caller records each log
 // request). Everything else is empty so no other enrichment side-effects fire.

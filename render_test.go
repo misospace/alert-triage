@@ -830,6 +830,38 @@ func TestNoscopeBackendStateStatesUnqueried(t *testing.T) {
 	}
 }
 
+// TestPodLogsOmittedCountIsRendered pins the render half of #423: the count of
+// candidates the per-group fetch cap dropped must reach the model prompt and
+// the chat digest. A count that stops at a struct field no renderer reads is
+// the same silent gap the cap itself would otherwise create.
+func TestPodLogsOmittedCountIsRendered(t *testing.T) {
+	g := Group{
+		Key:        "sig-logcap",
+		Namespaces: []string{"ns1"},
+		Alerts:     []Alert{{Status: "firing", Labels: map[string]string{"alertname": "KubePodNotReady", "namespace": "ns1"}}},
+	}
+	en := Enrichment{PodLogsOmitted: 3, ContextPodLogs: map[string]string{"ns1/noise": "chatter"}}
+
+	model := renderEvidence(Report{Group: g, Enrichment: en})
+	if !strings.Contains(model, "3 more candidate pods were not fetched") {
+		t.Errorf("model prompt must state the dropped count:\n%s", model)
+	}
+
+	discord := discordDescription(&Config{}, Report{Group: g, Enrichment: en})
+	if !strings.Contains(discord, "3 more candidate pods were not fetched") {
+		t.Errorf("discord must state the dropped count:\n%s", discord)
+	}
+
+	// Nothing dropped means no cap statement on either surface.
+	en2 := Enrichment{ContextPodLogs: map[string]string{"ns1/noise": "chatter"}}
+	if got := renderEvidence(Report{Group: g, Enrichment: en2}); strings.Contains(got, "more candidate pods") {
+		t.Errorf("a group with no dropped candidates must not render the cap statement:\n%s", got)
+	}
+	if got := discordDescription(&Config{}, Report{Group: g, Enrichment: en2}); strings.Contains(got, "Pod logs omitted") {
+		t.Errorf("a group with no dropped candidates must not render the omission line:\n%s", got)
+	}
+}
+
 func TestParseTriageTolerance(t *testing.T) {
 	want := `{"narrative":"n","fix_location":"git","what_to_change":"w","confidence":"high"}`
 	for name, raw := range map[string]string{
