@@ -228,6 +228,58 @@ func TestHistoryAppendAfterIncompleteFinalRecord(t *testing.T) {
 	}
 }
 
+// TestHistoryAppendToWriteOnlyFile guards the O_RDWR open in appendLine: a
+// pre-existing write-only history file (mode 0o200) fails an O_RDWR open, and
+// the append must fall back to O_WRONLY so history still persists instead of
+// silently stopping. The tail check is skipped in that mode because the last
+// byte cannot be read.
+func TestHistoryAppendToWriteOnlyFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions; the write-only case cannot be reproduced")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.jsonl")
+	retain := 24 * time.Hour
+
+	now := time.Now()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(f).Encode(sighting{Signature: "first_sig", Title: "first_title", At: now}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := os.Chmod(path, 0o200); err != nil {
+		t.Fatal(err)
+	}
+
+	// load cannot read the file either, so this starts empty; the append
+	// under test must still land on disk.
+	h, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(h.entries); got != 0 {
+		t.Errorf("expected empty history for unreadable file, got %d", got)
+	}
+	h.Record("second_sig", "second_title", now.Add(time.Minute))
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reloaded.entries); got != 2 {
+		t.Errorf("after append to write-only file, expected 2 entries, got %d", got)
+	}
+	if got := reloaded.PriorSeen("second_sig"); got != 1 {
+		t.Errorf("PriorSeen(second_sig) = %d, want 1 (append must persist despite write-only mode)", got)
+	}
+}
+
 func TestHistoryRecordPriorCount(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "history.jsonl")
