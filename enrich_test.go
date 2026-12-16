@@ -4441,3 +4441,44 @@ func selfSignedCAPEM(t *testing.T) []byte {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
+
+// TestKubeBearerTokenReadFailureLogsOnce pins the diagnosability fix: when the
+// token file is unreadable, a one-time log line names the path and the error
+// so a persistent mount problem is visible before the apiserver starts
+// rejecting with 401s. The credential never reaches the log.
+func TestKubeBearerTokenReadFailureLogsOnce(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	missing := filepath.Join(t.TempDir(), "gone")
+	k := &kube{
+		token:           "startup-tok",
+		tokenPath:       missing,
+		tokenReadWarned: &sync.Once{},
+	}
+
+	got := k.bearerToken()
+	if got != "startup-tok" {
+		t.Fatalf("bearerToken = %q, want %q", got, "startup-tok")
+	}
+	got = k.bearerToken()
+	if got != "startup-tok" {
+		t.Fatalf("bearerToken (second call) = %q, want %q", got, "startup-tok")
+	}
+
+	out := logBuf.String()
+	if out == "" {
+		t.Fatal("expected a log line on the fallback path")
+	}
+	if !strings.Contains(out, missing) {
+		t.Errorf("log must name the token path, got %q", out)
+	}
+	if strings.Contains(out, "startup-tok") {
+		t.Errorf("log must not carry the credential, got %q", out)
+	}
+	if n := strings.Count(out, "SA token file unreadable"); n != 1 {
+		t.Errorf("expected exactly one log line, got %d", n)
+	}
+}

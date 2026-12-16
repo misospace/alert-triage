@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -38,6 +39,10 @@ type kube struct {
 	hc        *http.Client
 	logs      *logsBackend
 	cluster   string // cluster label this client belongs to (empty = local/default)
+	// tokenReadWarned fires at most once per process when the token file is
+	// unreadable, so a persistent mount problem is diagnosable without spamming
+	// every request. Shared across withFlush copies via the pointer.
+	tokenReadWarned *sync.Once
 	// flush memoizes the reads every group of one flush shares. It is nil on
 	// the shared client and set only on the per-flush copy from withFlush, so
 	// it is never written on a *kube two goroutines share (issue #374).
@@ -82,7 +87,8 @@ func newKubeFromDir(cluster, dir string) (*kube, error) {
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
 		},
-		logs: newLogsBackend(),
+		logs:            newLogsBackend(),
+		tokenReadWarned: &sync.Once{},
 	}, nil
 }
 
@@ -92,10 +98,15 @@ func newKubeFromDir(cluster, dir string) (*kube, error) {
 // fallback; the value itself never reaches a log or an error message.
 func (k *kube) bearerToken() string {
 	if k.tokenPath != "" {
-		if b, err := os.ReadFile(k.tokenPath); err == nil {
-			if tok := strings.TrimSpace(string(b)); tok != "" {
-				return tok
+		b, err := os.ReadFile(k.tokenPath)
+		if err != nil {
+			if k.tokenReadWarned != nil {
+				k.tokenReadWarned.Do(func() {
+					logf("enrich: SA token file unreadable (%s): %v", k.tokenPath, err)
+				})
 			}
+		} else if tok := strings.TrimSpace(string(b)); tok != "" {
+			return tok
 		}
 	}
 	return k.token
