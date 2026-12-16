@@ -3,13 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4177,4 +4186,224 @@ func TestFetchEventsRefusesNamespaceNotOneSegment(t *testing.T) {
 		eventsHits[1] != "/api/v1/events?fieldSelector=type!=Normal" {
 		t.Errorf("unexpected events reads, got %v", eventsHits)
 	}
+}
+
+// TestKubeGetFollowsTokenRotation pins the fix for #421: the process is
+// long-lived and kubelet rotates the projected SA token under it, so every
+// object read must carry the token file's current contents. The client is
+// never rebuilt between reads, and the token captured at construction is
+// only a fallback — it must never ride along while the file is readable.
+func TestKubeGetFollowsTokenRotation(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	writeToken := func(tok string) {
+		t.Helper()
+		if err := os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+	}
+	writeToken("tok-one")
+
+	var mu sync.Mutex
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer srv.Close()
+
+	k := &kube{base: srv.URL, hc: srv.Client(), token: "startup-tok", tokenPath: tokenFile}
+	var out podList
+	if err := k.get(context.Background(), "/api/v1/namespaces/ns1/pods", &out); err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	writeToken("tok-two") // kubelet rotation: the file is replaced under the process
+	if err := k.get(context.Background(), "/api/v1/namespaces/ns1/pods", &out); err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"Bearer tok-one", "Bearer tok-two"}
+	if !slices.Equal(auth, want) {
+		t.Errorf("object reads must carry the current token file, got %v", auth)
+	}
+}
+
+// TestFetchPodLogsFollowsTokenRotation is the pod-log arm of #421: the log
+// reads run on goroutines spawned per flush, so they must pick up a rotated
+// token file too, on the same shared client.
+func TestFetchPodLogsFollowsTokenRotation(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("tok-one\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+
+	var mu sync.Mutex
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if !strings.HasSuffix(r.URL.Path, "/log") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, "line one\nline two\n")
+	}))
+	defer srv.Close()
+
+	k := &kube{base: srv.URL, hc: srv.Client(), token: "startup-tok", tokenPath: tokenFile}
+	specs := []podLogSpec{{Namespace: "ns1", Name: "p1", Container: "app"}}
+	logs, _ := k.fetchPodLogs(context.Background(), specs, DefaultPodLogConcurrency)
+	if len(logs) != 1 {
+		t.Fatalf("first fetch: want 1 log, got %d", len(logs))
+	}
+	if err := os.WriteFile(tokenFile, []byte("tok-two\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	logs, _ = k.fetchPodLogs(context.Background(), specs, DefaultPodLogConcurrency)
+	if len(logs) != 1 {
+		t.Fatalf("second fetch: want 1 log, got %d", len(logs))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"Bearer tok-one", "Bearer tok-two"}
+	if !slices.Equal(auth, want) {
+		t.Errorf("pod log reads must carry the current token file, got %v", auth)
+	}
+}
+
+// TestKubeBearerTokenReadFailure pins the failure rule for #421: a missing
+// or empty token file falls back to the token captured at construction
+// instead of blocking the read or sending a bare "Bearer ", and the failure
+// never puts a credential into an error message or a log line.
+func TestKubeBearerTokenReadFailure(t *testing.T) {
+	var mu sync.Mutex
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/denied") {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	// A missing token file: the read still goes out with the startup token,
+	// so a transient mount problem costs no evidence while that token lives.
+	k := &kube{base: srv.URL, hc: srv.Client(), token: "startup-tok", tokenPath: filepath.Join(t.TempDir(), "gone")}
+	var out podList
+	if err := k.get(context.Background(), "/api/v1/namespaces/ns1/pods", &out); err != nil {
+		t.Fatalf("a missing token file must not block the read: %v", err)
+	}
+
+	// An empty token file is the same failure: never send a bare "Bearer ".
+	empty := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(empty, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	k.tokenPath = empty
+	if err := k.get(context.Background(), "/api/v1/namespaces/ns1/pods", &out); err != nil {
+		t.Fatalf("an empty token file must not block the read: %v", err)
+	}
+
+	// When the apiserver also rejects the fallback, the error names the path
+	// and the status only — never the credential.
+	err := k.get(context.Background(), "/denied", &out)
+	if err == nil {
+		t.Fatal("a rejected read must return an error")
+	}
+	if strings.Contains(err.Error(), "startup-tok") {
+		t.Errorf("the error must not carry the credential, got %q", err.Error())
+	}
+	if strings.Contains(logBuf.String(), "startup-tok") {
+		t.Errorf("a token failure must not log the credential, got %q", logBuf.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"Bearer startup-tok", "Bearer startup-tok", "Bearer startup-tok"}; !slices.Equal(auth, want) {
+		t.Errorf("token read failures must fall back to the startup token, got %v", auth)
+	}
+}
+
+// TestKubeBearerStaticToken pins the compatibility path: a kube built
+// without a tokenPath sends the token it was given, with no file reads.
+func TestKubeBearerStaticToken(t *testing.T) {
+	k := &kube{token: "static-tok"}
+	if got := k.bearerToken(); got != "static-tok" {
+		t.Errorf("bearerToken = %q, want %q", got, "static-tok")
+	}
+}
+
+// TestNewKubeWiresTokenPath pins that the production constructor points the
+// client at the mounted token file, so rotation reaches every read of the
+// long-lived process. The CA is a generated self-signed certificate:
+// newKube only parses it, it never dials.
+func TestNewKubeWiresTokenPath(t *testing.T) {
+	dir := t.TempDir()
+	prev := saDir
+	saDir = dir
+	t.Cleanup(func() { saDir = prev })
+
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("startup-tok\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), selfSignedCAPEM(t), 0o600); err != nil {
+		t.Fatalf("write ca.crt: %v", err)
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+
+	k, err := newKube("")
+	if err != nil {
+		t.Fatalf("newKube: %v", err)
+	}
+	if k.tokenPath != tokenFile {
+		t.Errorf("newKube must wire the token file path, got %q", k.tokenPath)
+	}
+	if got := k.bearerToken(); got != "startup-tok" {
+		t.Errorf("bearerToken before rotation = %q, want %q", got, "startup-tok")
+	}
+	if err := os.WriteFile(tokenFile, []byte("rotated-tok\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	if got := k.bearerToken(); got != "rotated-tok" {
+		t.Errorf("bearerToken after rotation = %q, want %q", got, "rotated-tok")
+	}
+}
+
+func selfSignedCAPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create CA certificate: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }

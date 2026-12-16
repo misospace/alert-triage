@@ -17,7 +17,9 @@ import (
 	"unicode/utf8"
 )
 
-const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+// saDir is the in-cluster ServiceAccount mount, a variable so tests can
+// point the client at a temporary mount instead.
+var saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 // kube is a minimal read-only Kubernetes client. client-go would pull in a very
 // large dependency tree for what amounts to four GETs, so this talks to the
@@ -31,11 +33,12 @@ const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 // synchronisation. The value now lives only on the per-call path so it
 // never needs to be written here.
 type kube struct {
-	base    string
-	token   string
-	hc      *http.Client
-	logs    *logsBackend
-	cluster string // cluster label this client belongs to (empty = local/default)
+	base      string
+	token     string // credential captured at construction; fallback when tokenPath is set
+	tokenPath string // SA token file re-read per request; empty = static token only
+	hc        *http.Client
+	logs      *logsBackend
+	cluster   string // cluster label this client belongs to (empty = local/default)
 	// flush memoizes the reads every group of one flush shares. It is nil on
 	// the shared client and set only on the per-flush copy from withFlush, so
 	// it is never written on a *kube two goroutines share (issue #374).
@@ -65,9 +68,10 @@ func newKube(cluster string) (*kube, error) {
 		return nil, fmt.Errorf("bad service account CA")
 	}
 	return &kube{
-		cluster: cluster,
-		base:    fmt.Sprintf("https://%s:%s", host, port),
-		token:   strings.TrimSpace(string(token)),
+		cluster:   cluster,
+		base:      fmt.Sprintf("https://%s:%s", host, port),
+		token:     strings.TrimSpace(string(token)),
+		tokenPath: saDir + "/token",
 		hc: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
@@ -76,12 +80,27 @@ func newKube(cluster string) (*kube, error) {
 	}, nil
 }
 
+// bearerToken is the credential for one API request. kubelet rotates the
+// projected SA token under a long-lived process, so with tokenPath set the
+// file is re-read per request and the construction-time token is only the
+// fallback; the value itself never reaches a log or an error message.
+func (k *kube) bearerToken() string {
+	if k.tokenPath != "" {
+		if b, err := os.ReadFile(k.tokenPath); err == nil {
+			if tok := strings.TrimSpace(string(b)); tok != "" {
+				return tok
+			}
+		}
+	}
+	return k.token
+}
+
 func (k *kube) get(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.base+path, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+k.token)
+	req.Header.Set("Authorization", "Bearer "+k.bearerToken())
 	req.Header.Set("Accept", "application/json")
 	resp, err := k.hc.Do(req)
 	if err != nil {
