@@ -246,7 +246,7 @@ func (k *kube) fetchPodLogs(ctx context.Context, specs []podLogSpec, concurrency
 			if err != nil {
 				return
 			}
-			req.Header.Set("Authorization", "Bearer "+k.bearerToken())
+			k.setAuth(req)
 			resp, err := k.hc.Do(req)
 			if err != nil {
 				logf("enrich: pod logs (%s): %v", key, err)

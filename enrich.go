@@ -101,12 +101,20 @@ func (k *kube) bearerToken() string {
 	return k.token
 }
 
+// setAuth writes the Authorization header only when a credential exists: an
+// empty token must never ride along as a bare "Bearer ".
+func (k *kube) setAuth(req *http.Request) {
+	if tok := k.bearerToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+}
+
 func (k *kube) get(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.base+path, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+k.bearerToken())
+	k.setAuth(req)
 	req.Header.Set("Accept", "application/json")
 	resp, err := k.hc.Do(req)
 	if err != nil {

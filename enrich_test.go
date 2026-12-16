@@ -4340,6 +4340,43 @@ func TestKubeBearerTokenReadFailure(t *testing.T) {
 	}
 }
 
+// TestKubeBearerEmptyCredentialOmitsHeader pins the gap the #421 review
+// found: the never-send-a-bare-"Bearer " guarantee must also hold when the
+// startup token is empty — an empty credential at construction with a file
+// that stays unreadable omits the Authorization header entirely, on both
+// request paths.
+func TestKubeBearerEmptyCredentialOmitsHeader(t *testing.T) {
+	var mu sync.Mutex
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer srv.Close()
+
+	// No startup token and no token file: the reads still go out, only
+	// unauthenticated, so the apiserver's own rejection stays the failure.
+	k := &kube{base: srv.URL, hc: srv.Client(), tokenPath: filepath.Join(t.TempDir(), "gone")}
+	var out podList
+	if err := k.get(context.Background(), "/api/v1/namespaces/ns1/pods", &out); err != nil {
+		t.Fatalf("an empty credential must not block the read: %v", err)
+	}
+	k.fetchPodLogs(context.Background(), []podLogSpec{{Namespace: "ns1", Name: "p1"}}, DefaultPodLogConcurrency)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auth) != 2 {
+		t.Fatalf("both request paths must reach the server, got %d requests", len(auth))
+	}
+	for _, got := range auth {
+		if got != "" {
+			t.Errorf("an empty credential must omit the Authorization header, got %q", got)
+		}
+	}
+}
+
 // TestKubeBearerStaticToken pins the compatibility path: a kube built
 // without a tokenPath sends the token it was given, with no file reads.
 func TestKubeBearerStaticToken(t *testing.T) {
