@@ -17,9 +17,8 @@ import (
 	"unicode/utf8"
 )
 
-// saDir is the in-cluster ServiceAccount mount, a variable so tests can
-// point the client at a temporary mount instead.
-var saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+// saDir is the in-cluster ServiceAccount mount.
+const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 // kube is a minimal read-only Kubernetes client. client-go would pull in a very
 // large dependency tree for what amounts to four GETs, so this talks to the
@@ -51,15 +50,22 @@ type kube struct {
 // right for the single-cluster case and wrong the moment one instance receives
 // alerts from elsewhere — see the invariant in AGENTS.md.
 func newKube(cluster string) (*kube, error) {
+	return newKubeFromDir(cluster, saDir)
+}
+
+// newKubeFromDir builds the client from an explicit ServiceAccount directory.
+// Tests pass a temporary mount here instead of rewriting package state, which
+// would race once any test uses t.Parallel().
+func newKubeFromDir(cluster, dir string) (*kube, error) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" {
 		return nil, fmt.Errorf("not running in-cluster")
 	}
-	token, err := os.ReadFile(saDir + "/token")
+	token, err := os.ReadFile(dir + "/token")
 	if err != nil {
 		return nil, err
 	}
-	ca, err := os.ReadFile(saDir + "/ca.crt")
+	ca, err := os.ReadFile(dir + "/ca.crt")
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +77,7 @@ func newKube(cluster string) (*kube, error) {
 		cluster:   cluster,
 		base:      fmt.Sprintf("https://%s:%s", host, port),
 		token:     strings.TrimSpace(string(token)),
-		tokenPath: saDir + "/token",
+		tokenPath: dir + "/token",
 		hc: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},

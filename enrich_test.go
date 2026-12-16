@@ -4352,12 +4352,9 @@ func TestKubeBearerStaticToken(t *testing.T) {
 // TestNewKubeWiresTokenPath pins that the production constructor points the
 // client at the mounted token file, so rotation reaches every read of the
 // long-lived process. The CA is a generated self-signed certificate:
-// newKube only parses it, it never dials.
+// newKubeFromDir only parses it, it never dials.
 func TestNewKubeWiresTokenPath(t *testing.T) {
 	dir := t.TempDir()
-	prev := saDir
-	saDir = dir
-	t.Cleanup(func() { saDir = prev })
 
 	tokenFile := filepath.Join(dir, "token")
 	if err := os.WriteFile(tokenFile, []byte("startup-tok\n"), 0o600); err != nil {
@@ -4369,12 +4366,12 @@ func TestNewKubeWiresTokenPath(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
 
-	k, err := newKube("")
+	k, err := newKubeFromDir("", dir)
 	if err != nil {
-		t.Fatalf("newKube: %v", err)
+		t.Fatalf("newKubeFromDir: %v", err)
 	}
 	if k.tokenPath != tokenFile {
-		t.Errorf("newKube must wire the token file path, got %q", k.tokenPath)
+		t.Errorf("the constructor must wire the token file path, got %q", k.tokenPath)
 	}
 	if got := k.bearerToken(); got != "startup-tok" {
 		t.Errorf("bearerToken before rotation = %q, want %q", got, "startup-tok")
