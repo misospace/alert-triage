@@ -13,10 +13,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
+// saDir is the in-cluster ServiceAccount mount.
 const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 // kube is a minimal read-only Kubernetes client. client-go would pull in a very
@@ -31,11 +33,16 @@ const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 // synchronisation. The value now lives only on the per-call path so it
 // never needs to be written here.
 type kube struct {
-	base    string
-	token   string
-	hc      *http.Client
-	logs    *logsBackend
-	cluster string // cluster label this client belongs to (empty = local/default)
+	base      string
+	token     string // credential captured at construction; fallback when tokenPath is set
+	tokenPath string // SA token file re-read per request; empty = static token only
+	hc        *http.Client
+	logs      *logsBackend
+	cluster   string // cluster label this client belongs to (empty = local/default)
+	// tokenReadWarned fires at most once per process when the token file is
+	// unreadable, so a persistent mount problem is diagnosable without spamming
+	// every request. Shared across withFlush copies via the pointer.
+	tokenReadWarned *sync.Once
 	// flush memoizes the reads every group of one flush shares. It is nil on
 	// the shared client and set only on the per-flush copy from withFlush, so
 	// it is never written on a *kube two goroutines share (issue #374).
@@ -48,15 +55,22 @@ type kube struct {
 // right for the single-cluster case and wrong the moment one instance receives
 // alerts from elsewhere — see the invariant in AGENTS.md.
 func newKube(cluster string) (*kube, error) {
+	return newKubeFromDir(cluster, saDir)
+}
+
+// newKubeFromDir builds the client from an explicit ServiceAccount directory.
+// Tests pass a temporary mount here instead of rewriting package state, which
+// would race once any test uses t.Parallel().
+func newKubeFromDir(cluster, dir string) (*kube, error) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" {
 		return nil, fmt.Errorf("not running in-cluster")
 	}
-	token, err := os.ReadFile(saDir + "/token")
+	token, err := os.ReadFile(dir + "/token")
 	if err != nil {
 		return nil, err
 	}
-	ca, err := os.ReadFile(saDir + "/ca.crt")
+	ca, err := os.ReadFile(dir + "/ca.crt")
 	if err != nil {
 		return nil, err
 	}
@@ -65,15 +79,45 @@ func newKube(cluster string) (*kube, error) {
 		return nil, fmt.Errorf("bad service account CA")
 	}
 	return &kube{
-		cluster: cluster,
-		base:    fmt.Sprintf("https://%s:%s", host, port),
-		token:   strings.TrimSpace(string(token)),
+		cluster:   cluster,
+		base:      fmt.Sprintf("https://%s:%s", host, port),
+		token:     strings.TrimSpace(string(token)),
+		tokenPath: dir + "/token",
 		hc: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
 		},
-		logs: newLogsBackend(),
+		logs:            newLogsBackend(),
+		tokenReadWarned: &sync.Once{},
 	}, nil
+}
+
+// bearerToken is the credential for one API request. kubelet rotates the
+// projected SA token under a long-lived process, so with tokenPath set the
+// file is re-read per request and the construction-time token is only the
+// fallback; the value itself never reaches a log or an error message.
+func (k *kube) bearerToken() string {
+	if k.tokenPath != "" {
+		b, err := os.ReadFile(k.tokenPath)
+		if err != nil {
+			if k.tokenReadWarned != nil {
+				k.tokenReadWarned.Do(func() {
+					logf("enrich: SA token file unreadable (%s): %v", k.tokenPath, err)
+				})
+			}
+		} else if tok := strings.TrimSpace(string(b)); tok != "" {
+			return tok
+		}
+	}
+	return k.token
+}
+
+// setAuth writes the Authorization header only when a credential exists: an
+// empty token must never ride along as a bare "Bearer ".
+func (k *kube) setAuth(req *http.Request) {
+	if tok := k.bearerToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 }
 
 func (k *kube) get(ctx context.Context, path string, out any) error {
@@ -81,7 +125,7 @@ func (k *kube) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+k.token)
+	k.setAuth(req)
 	req.Header.Set("Accept", "application/json")
 	resp, err := k.hc.Do(req)
 	if err != nil {
