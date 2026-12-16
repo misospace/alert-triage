@@ -871,6 +871,9 @@ func renderEvidence(r Report) string {
 	writeUntrustedFinding(&b, "Other container termination messages in the namespace", r.Enrichment.ContextContainerTerminationMessages,
 		podScanNegative(r.Enrichment.PodScanInspected, namespaced, "no other terminated containers left a message"))
 	writePodLogBlock(&b, "Other pod logs in the namespace", r.Enrichment.ContextPodLogs, r.Enrichment.ContextPodLogProvenance)
+	if r.Enrichment.PodLogsOmitted > 0 {
+		fmt.Fprintf(&b, "\nPod log fetch cap: %d more candidate pods were not fetched, so their logs are absent from the pod-log blocks above.\n", r.Enrichment.PodLogsOmitted)
+	}
 	// Same-claim siblings are comparison context, never the subject: they
 	// mount a claim the subject mounts, but that relationship alone does not
 	// say what workload the claim serves.
@@ -1228,6 +1231,9 @@ func discordDescription(cfg *Config, r Report) string {
 			}
 			fmt.Fprintf(&desc, "**Pod failure logs** — `%s`:\n```\n%s\n```\n", label, sanitizeFenceContent(strings.TrimSpace(log)))
 		}
+	}
+	if r.Enrichment.PodLogsOmitted > 0 {
+		fmt.Fprintf(&desc, "\n**Pod logs omitted:** %d more candidate pods were not fetched (per-group cap), so their logs are not shown.\n", r.Enrichment.PodLogsOmitted)
 	}
 	switch r.Enrichment.BackendState {
 	case "off":
