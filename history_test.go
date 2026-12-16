@@ -123,6 +123,111 @@ func TestHistoryLoadValidFinalLineWithoutNewline(t *testing.T) {
 	}
 }
 
+// TestHistoryAppendPreservesUnterminatedFinalLine is the regression for issue
+// #422: a valid final record that ends the file without a trailing newline
+// loads fine, but the next append used to fuse the new record onto the same
+// JSONL line, so a restart dropped both sightings. The append must terminate
+// the existing line first so both complete records survive a reload.
+func TestHistoryAppendPreservesUnterminatedFinalLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.jsonl")
+	retain := 24 * time.Hour
+
+	now := time.Now()
+	first := sighting{Signature: "first_sig", Title: "first_title", At: now}
+	secondAt := now.Add(time.Minute)
+
+	// Seed the file with a complete record and no trailing newline: json.Marshal
+	// (unlike Encoder.Encode) adds no newline, so the file ends mid-record.
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// Reopen, record a second sighting (the append under test), reopen again.
+	h, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Record("second_sig", "second_title", secondAt); got != 0 {
+		t.Errorf("Record prior = %d, want 0 (second_sig is new)", got)
+	}
+
+	reloaded, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reloaded.entries); got != 2 {
+		t.Errorf("after append, expected 2 entries, got %d", got)
+	}
+	if got := reloaded.PriorSeen("first_sig"); got != 1 {
+		t.Errorf("PriorSeen(first_sig) = %d, want 1 (unterminated final line must survive the append)", got)
+	}
+	if got := reloaded.PriorSeen("second_sig"); got != 1 {
+		t.Errorf("PriorSeen(second_sig) = %d, want 1 (appended record must be on its own line)", got)
+	}
+}
+
+// TestHistoryAppendAfterIncompleteFinalRecord is the second half of issue #422:
+// when the previous final record is incomplete (a kill mid-write leaves a partial
+// line with no newline), the append must still keep the new sighting on its own
+// line. Only the incomplete record is skipped on reload; the new sighting
+// survives.
+func TestHistoryAppendAfterIncompleteFinalRecord(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.jsonl")
+	retain := 24 * time.Hour
+
+	now := time.Now()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A complete, newline-terminated record ...
+	if err := json.NewEncoder(f).Encode(sighting{Signature: "valid_sig", Title: "valid_title", At: now}); err != nil {
+		t.Fatal(err)
+	}
+	// ... followed by an incomplete record with no trailing newline.
+	if _, err := f.WriteString(`{"sig":"partial`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	h, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(h.entries); got != 1 {
+		t.Errorf("expected only valid_sig loaded (partial skipped), got %d", got)
+	}
+	h.Record("new_sig", "new_title", now.Add(time.Minute))
+
+	reloaded, err := NewHistory(path, retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reloaded.entries); got != 2 {
+		t.Errorf("expected 2 entries (valid + new; partial skipped), got %d", got)
+	}
+	if got := reloaded.PriorSeen("valid_sig"); got != 1 {
+		t.Errorf("PriorSeen(valid_sig) = %d, want 1", got)
+	}
+	if got := reloaded.PriorSeen("new_sig"); got != 1 {
+		t.Errorf("PriorSeen(new_sig) = %d, want 1 (new sighting must survive the incomplete prior record)", got)
+	}
+	if got := reloaded.PriorSeen("partial"); got != 0 {
+		t.Errorf("PriorSeen(partial) = %d, want 0 (incomplete record must be skipped)", got)
+	}
+}
+
 func TestHistoryRecordPriorCount(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "history.jsonl")

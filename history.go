@@ -296,17 +296,47 @@ func (h *History) appendLine(s sighting) {
 	}
 	h.fileMu.Lock()
 	defer h.fileMu.Unlock()
-	f, err := os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	// O_RDWR, not O_WRONLY: terminateLine must read the file's last byte to
+	// tell whether the existing tail is already newline-terminated.
+	f, err := os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		logf("history: append failed: %v", err)
 		return
 	}
 	defer f.Close()
+	if err := terminateLine(f); err != nil {
+		logf("history: could not terminate existing line, skipping append: %v", err)
+		return
+	}
 	if err := json.NewEncoder(f).Encode(s); err != nil {
 		logf("history: encode failed: %v", err)
 		return
 	}
 	h.lastAppendedSeq = s.seq
+}
+
+// terminateLine newline-terminates the file's existing tail before a new record
+// is appended to it. An unterminated tail — a complete final record missing its
+// newline, or a partial record from a kill mid-write — would otherwise fuse the
+// new record onto the same JSONL line and drop both on the next load. Empty and
+// already-terminated files are left untouched.
+func terminateLine(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], st.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	_, err = f.Write([]byte("\n"))
+	return err
 }
 
 // compactRewriteDelay is a hook tests use to slow the temp-file write
