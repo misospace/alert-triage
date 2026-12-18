@@ -508,6 +508,66 @@ func TestFlushReadsSharePodListingAndNodes(t *testing.T) {
 	}
 }
 
+// The Kustomization memo hands out a cloned spec so no caller shares a
+// backing array with the flush; the pod and node hand-outs get the same
+// isolation, so a group that mutates what it was handed cannot corrupt the
+// evidence the next group reads (issue #410).
+func TestFlushMemoHandOutsAreDetachedCopies(t *testing.T) {
+	var podHits, nodeHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/namespaces/ns-a/pods":
+			atomic.AddInt32(&podHits, 1)
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"p1","namespace":"ns-a"},"spec":{"nodeName":"worker-1"}},{"metadata":{"name":"p2","namespace":"ns-a"},"spec":{"nodeName":"worker-2"}}]}`)
+		case "/api/v1/nodes":
+			atomic.AddInt32(&nodeHits, 1)
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"worker-9"},"status":{"conditions":[{"type":"Ready","status":"False","reason":"KubeletNotReady"}]}},{"metadata":{"name":"worker-8"},"status":{"conditions":[{"type":"Ready","status":"False","reason":"KubeletNotReady"}]}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		}
+	}))
+	defer srv.Close()
+
+	k := (&kube{hc: srv.Client(), base: srv.URL}).withFlush()
+	ctx := context.Background()
+
+	first, err := k.podsForNamespace(ctx, "ns-a")
+	if err != nil || len(first.Items) != 2 {
+		t.Fatalf("first pod hand-out: %d items, err %v", len(first.Items), err)
+	}
+	first.Items[0].Metadata.Name = "hijacked"
+	first.Items[0], first.Items[1] = first.Items[1], first.Items[0]
+
+	second, err := k.podsForNamespace(ctx, "ns-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Items) != 2 || second.Items[0].Metadata.Name != "p1" || second.Items[1].Metadata.Name != "p2" {
+		t.Errorf("second pod hand-out = [%q %q], want the unmutated listing the first hand-out could not reach",
+			second.Items[0].Metadata.Name, second.Items[1].Metadata.Name)
+	}
+	if got := atomic.LoadInt32(&podHits); got != 1 {
+		t.Errorf("namespace pod list read %d times, want 1 per flush", got)
+	}
+
+	names1, inspected1 := k.unhealthyNodes(ctx)
+	if !inspected1 || len(names1) != 2 {
+		t.Fatalf("first node hand-out = %q (inspected %v), want two findings", names1, inspected1)
+	}
+	names1[0] = "hijacked"
+	names1[0], names1[1] = names1[1], names1[0]
+
+	names2, inspected2 := k.unhealthyNodes(ctx)
+	if !inspected2 || len(names2) != 2 ||
+		names2[0] != "worker-9 NotReady: KubeletNotReady" || names2[1] != "worker-8 NotReady: KubeletNotReady" {
+		t.Errorf("second node hand-out = %q, want the unmutated findings the first hand-out could not reach", names2)
+	}
+	if got := atomic.LoadInt32(&nodeHits); got != 1 {
+		t.Errorf("node list read %d times, want 1 per flush", got)
+	}
+}
+
 // A cached failure must keep every consequence the fresh failure drove: the
 // group still reports the scan as uninspected and names the gap in its
 // scope, and the apiserver is asked once per flush rather than once per

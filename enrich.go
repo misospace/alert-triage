@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,6 +161,12 @@ const kubeBodyCap = metricsBodyCap
 // not expose on-disk file ownership or mode, and nothing here claims to.
 type podList struct {
 	Items []podItem `json:"items"`
+}
+
+// clone detaches the Items slice from any copy of it, so the flush memo and
+// its callers never share a backing array (issue #410).
+func (p podList) clone() podList {
+	return podList{Items: slices.Clone(p.Items)}
 }
 
 // podItem is one pod as the apiserver returns it. The declared identity and
@@ -912,6 +919,9 @@ func alertNamespace(a Alert) string {
 // point: a namespace the apiserver refuses must be refused once per flush,
 // not once per group. Callers still react to the error at their own site, so
 // a cached failure keeps every scope statement and inspected flag it drove.
+// Hand-outs are detached from the memo: every reader receives its own copy of
+// a cached slice, so no group can write through to what the next group reads
+// (issue #410).
 type flushReads struct {
 	pods  map[string]podsResult
 	nodes *nodesResult
@@ -953,10 +963,12 @@ func (k *kube) withFlush() *kube {
 // here is escaped into a different segment). The namespace is alert-supplied
 // text, so callers keep their own refusal checks and log the escaped value,
 // never the raw label; this helper reads, and caches the read for the flush.
+// The hand-out is a detached copy, so callers may reorder or rewrite their
+// Items without reaching the memo (issue #410).
 func (k *kube) podsForNamespace(ctx context.Context, ns string) (podList, error) {
 	if k.flush != nil {
 		if r, ok := k.flush.pods[ns]; ok {
-			return r.pods, r.err
+			return r.pods.clone(), r.err
 		}
 	}
 	var pods podList
@@ -964,7 +976,7 @@ func (k *kube) podsForNamespace(ctx context.Context, ns string) (podList, error)
 	if k.flush != nil {
 		k.flush.pods[ns] = podsResult{pods: pods, err: err}
 	}
-	return pods, err
+	return pods.clone(), err
 }
 
 // ResolveNodes maps alert identities to the node their pod runs on, so
@@ -1775,7 +1787,7 @@ func ownershipChain(kind, nsName string, refs []ownerRef, identity string) strin
 // honestly for later groups instead of re-reading (issue #374).
 func (k *kube) unhealthyNodes(ctx context.Context) ([]string, bool) {
 	if k.flush != nil && k.flush.nodes != nil {
-		return k.flush.nodes.names, k.flush.nodes.inspected
+		return slices.Clone(k.flush.nodes.names), k.flush.nodes.inspected
 	}
 	var nodes nodeList
 	if err := k.get(ctx, "/api/v1/nodes", &nodes); err != nil {
@@ -1805,6 +1817,7 @@ func (k *kube) unhealthyNodes(ctx context.Context) ([]string, bool) {
 	}
 	if k.flush != nil {
 		k.flush.nodes = &nodesResult{names: out, inspected: true}
+		return slices.Clone(out), true
 	}
 	return out, true
 }
