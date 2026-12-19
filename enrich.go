@@ -919,8 +919,9 @@ func alertNamespace(a Alert) string {
 // not once per group. Callers still react to the error at their own site, so
 // a cached failure keeps every scope statement and inspected flag it drove.
 // Hand-outs are detached from the memo: every reader receives its own copy of
-// a cached slice, so no group can write through to what the next group reads
-// (issue #410).
+// the cached slice array, so element writes and reorders cannot reach the next
+// group (issue #410). The isolation covers the array only — pod label maps
+// and container slices inside items stay shared with the memo.
 type flushReads struct {
 	pods  map[string]podsResult
 	nodes *nodesResult
