@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,6 +161,11 @@ const kubeBodyCap = metricsBodyCap
 // not expose on-disk file ownership or mode, and nothing here claims to.
 type podList struct {
 	Items []podItem `json:"items"`
+}
+
+// clone returns a copy whose Items share no backing array with p (issue #410).
+func (p podList) clone() podList {
+	return podList{Items: slices.Clone(p.Items)}
 }
 
 // podItem is one pod as the apiserver returns it. The declared identity and
@@ -912,6 +918,10 @@ func alertNamespace(a Alert) string {
 // point: a namespace the apiserver refuses must be refused once per flush,
 // not once per group. Callers still react to the error at their own site, so
 // a cached failure keeps every scope statement and inspected flag it drove.
+// Hand-outs are detached from the memo: every reader receives its own copy of
+// the cached slice array, so element writes and reorders cannot reach the next
+// group (issue #410). The isolation covers the array only — pod label maps
+// and container slices inside items stay shared with the memo.
 type flushReads struct {
 	pods  map[string]podsResult
 	nodes *nodesResult
@@ -956,7 +966,7 @@ func (k *kube) withFlush() *kube {
 func (k *kube) podsForNamespace(ctx context.Context, ns string) (podList, error) {
 	if k.flush != nil {
 		if r, ok := k.flush.pods[ns]; ok {
-			return r.pods, r.err
+			return r.pods.clone(), r.err
 		}
 	}
 	var pods podList
@@ -964,7 +974,7 @@ func (k *kube) podsForNamespace(ctx context.Context, ns string) (podList, error)
 	if k.flush != nil {
 		k.flush.pods[ns] = podsResult{pods: pods, err: err}
 	}
-	return pods, err
+	return pods.clone(), err
 }
 
 // ResolveNodes maps alert identities to the node their pod runs on, so
@@ -1775,7 +1785,7 @@ func ownershipChain(kind, nsName string, refs []ownerRef, identity string) strin
 // honestly for later groups instead of re-reading (issue #374).
 func (k *kube) unhealthyNodes(ctx context.Context) ([]string, bool) {
 	if k.flush != nil && k.flush.nodes != nil {
-		return k.flush.nodes.names, k.flush.nodes.inspected
+		return slices.Clone(k.flush.nodes.names), k.flush.nodes.inspected
 	}
 	var nodes nodeList
 	if err := k.get(ctx, "/api/v1/nodes", &nodes); err != nil {
@@ -1805,6 +1815,7 @@ func (k *kube) unhealthyNodes(ctx context.Context) ([]string, bool) {
 	}
 	if k.flush != nil {
 		k.flush.nodes = &nodesResult{names: out, inspected: true}
+		return slices.Clone(out), true
 	}
 	return out, true
 }
