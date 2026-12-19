@@ -163,8 +163,7 @@ type podList struct {
 	Items []podItem `json:"items"`
 }
 
-// clone detaches the Items slice from any copy of it, so the flush memo and
-// its callers never share a backing array (issue #410).
+// clone returns a copy whose Items share no backing array with p (issue #410).
 func (p podList) clone() podList {
 	return podList{Items: slices.Clone(p.Items)}
 }
@@ -963,8 +962,6 @@ func (k *kube) withFlush() *kube {
 // here is escaped into a different segment). The namespace is alert-supplied
 // text, so callers keep their own refusal checks and log the escaped value,
 // never the raw label; this helper reads, and caches the read for the flush.
-// The hand-out is a detached copy, so callers may reorder or rewrite their
-// Items without reaching the memo (issue #410).
 func (k *kube) podsForNamespace(ctx context.Context, ns string) (podList, error) {
 	if k.flush != nil {
 		if r, ok := k.flush.pods[ns]; ok {
