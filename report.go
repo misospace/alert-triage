@@ -1633,7 +1633,9 @@ func Deliver(ctx context.Context, cfg *Config, r Report) error {
 	if err != nil {
 		return err
 	}
-	resp, err := postDiscord(ctx, &http.Client{Timeout: 20 * time.Second}, cfg.DiscordURL, body)
+	deadline, cancelDelivery := context.WithTimeout(ctx, discordDeliveryTimeout)
+	defer cancelDelivery()
+	resp, err := postDiscord(deadline, &http.Client{Timeout: 20 * time.Second}, cfg.DiscordURL, body)
 	if err != nil {
 		return err
 	}
@@ -1654,12 +1656,33 @@ func Deliver(ctx context.Context, cfg *Config, r Report) error {
 // left as a final failure rather than slept through. Var so tests shrink it.
 var discordRetryMaxWait = 10 * time.Second //nolint:gochecknoglobals
 
+// discordDeliveryTimeout bounds one delivery end to end: both POSTs, hint
+// parsing, and the retry wait. The client's per-request timeout re-arms on each
+// attempt, so without this a 429 near a first timeout plus a stalled retry
+// could hold the serial flush loop for roughly three client timeouts. An
+// earlier caller deadline still wins. Var so tests shrink it.
+var discordDeliveryTimeout = 30 * time.Second //nolint:gochecknoglobals
+
+// discordRetryWait waits out a rate-limit hint, aborting on caller
+// cancellation. Var so tests can observe entry into the wait.
+var discordRetryWait = func(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // postDiscord posts a digest body, retrying a single rate-limit rejection after
 // the hint Discord supplies. Only 429 is retried: any other >=300 is returned
-// unchanged so a genuine delivery failure is never masked by retries. The wait
-// honors caller cancellation and is capped at discordRetryMaxWait; a 429 with
-// no positive hint, or one longer than the cap, is returned as a final response
-// rather than hammered. The caller owns the returned Body.
+// unchanged so a genuine delivery failure is never masked by retries. ctx must
+// bound the whole delivery: both attempts, hint parsing, and the wait run under
+// it, the wait is capped at discordRetryMaxWait, and a 429 with no positive
+// hint or one longer than the cap is returned as a final response rather than
+// hammered. The caller owns the returned Body.
 func postDiscord(ctx context.Context, client *http.Client, url string, body []byte) (*http.Response, error) {
 	attempt := func() (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -1682,12 +1705,8 @@ func postDiscord(ctx context.Context, client *http.Client, url string, body []by
 		resp.Body = http.NoBody
 		return resp, nil
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
+	if err := discordRetryWait(ctx, wait); err != nil {
+		return nil, err
 	}
 	return attempt()
 }

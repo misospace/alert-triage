@@ -409,16 +409,24 @@ func TestDeliver429OverCapHeaderBeatsBodyHint(t *testing.T) {
 
 // Cancelling the caller during the retry wait aborts promptly without a second
 // POST, so a rate-limit wait cannot overrun a shutdown deadline (#431).
+// Cancellation fires only after the client has entered the wait, so the test
+// cannot pass by cancelling the first POST.
 func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	var hits atomic.Int32
-	rejected := make(chan struct{})
-	var rejectOnce sync.Once
+	waiting := make(chan struct{})
+	var enterOnce sync.Once
+	origWait := discordRetryWait
+	discordRetryWait = func(ctx context.Context, wait time.Duration) error {
+		enterOnce.Do(func() { close(waiting) })
+		return origWait(ctx, wait)
+	}
+	t.Cleanup(func() { discordRetryWait = origWait })
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		hits.Add(1)
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusTooManyRequests)
-		rejectOnce.Do(func() { close(rejected) })
 	}))
 	defer srv.Close()
 
@@ -428,7 +436,7 @@ func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		<-rejected
+		<-waiting
 		cancel()
 	}()
 
@@ -436,6 +444,11 @@ func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	err := Deliver(ctx, &cfg, rpt)
 	elapsed := time.Since(start)
 
+	select {
+	case <-waiting:
+	default:
+		t.Error("client never entered the retry wait before finishing")
+	}
 	if err == nil {
 		t.Fatal("expected error when the caller cancels during the retry wait")
 	}
@@ -447,6 +460,51 @@ func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("expected no second POST after cancel, got %d", got)
+	}
+}
+
+// A whole delivery — both POSTs and the retry wait — is bounded by one
+// deadline, so a stalled retry cannot hold the serial flush loop for a full
+// second client timeout past the first (#431 review).
+func TestDeliver429RetryBoundedByDeliveryDeadline(t *testing.T) {
+	origWait, origDeadline := discordRetryMaxWait, discordDeliveryTimeout
+	discordRetryMaxWait = 10 * time.Second
+	discordDeliveryTimeout = 300 * time.Millisecond
+	t.Cleanup(func() {
+		discordRetryMaxWait, discordDeliveryTimeout = origWait, origDeadline
+	})
+
+	var hits atomic.Int32
+	stalled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if hits.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0.05")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		close(stalled)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cfg := Config{DiscordURL: srv.URL}
+	rpt := Report{Group: Group{Key: "sig", Alerts: []Alert{{Fingerprint: "fp-1"}}}}
+
+	start := time.Now()
+	err := Deliver(context.Background(), &cfg, rpt)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the delivery deadline to end the retry, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("delivery should end at its deadline, took %v", elapsed)
+	}
+	select {
+	case <-stalled:
+	case <-time.After(time.Second):
+		t.Error("expected a retry POST that the deadline then aborted")
 	}
 }
 
