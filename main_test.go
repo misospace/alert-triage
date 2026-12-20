@@ -434,8 +434,8 @@ func TestBufferCapRefusesNewest(t *testing.T) {
 		{Fingerprint: "first"}, {Fingerprint: "second"}, {Fingerprint: "third"},
 		{Fingerprint: "fourth"}, {Fingerprint: "fifth"},
 	}
-	if rejected := b.add(alerts); rejected != 2 {
-		t.Errorf("rejected = %d, want 2", rejected)
+	if accepted, rejected := b.add(alerts); accepted != 3 || rejected != 2 {
+		t.Errorf("accepted = %d, rejected = %d, want 3 and 2", accepted, rejected)
 	}
 	b.firstAt = time.Now().Add(-time.Second)
 	got := b.take(time.Now(), 0, 10*time.Second)
@@ -449,8 +449,92 @@ func TestBufferCapRefusesNewest(t *testing.T) {
 
 func TestBufferNoCapWhenUnset(t *testing.T) {
 	b := &buffer{}
-	if rejected := b.add([]Alert{{Fingerprint: "a"}, {Fingerprint: "b"}}); rejected != 0 {
+	if _, rejected := b.add([]Alert{{Fingerprint: "a"}, {Fingerprint: "b"}}); rejected != 0 {
 		t.Errorf("rejected = %d, want 0 when no cap is configured", rejected)
+	}
+}
+
+// The alerts-received counter must track what actually entered the window, not
+// the payload the gate handed over: Alertmanager re-sends a firing group on
+// every membership change and a full window refuses the newest, so counting the
+// pre-admission batch inflates the dashboard with copies and refusals (issue #432).
+func TestWebhookCountsOnlyBufferedAlerts(t *testing.T) {
+	payload := func(t *testing.T, alerts ...Alert) string {
+		t.Helper()
+		body, err := json.Marshal(Payload{Alerts: alerts})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return string(body)
+	}
+	post := func(t *testing.T, cfg *Config, buf *buffer, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
+		req.Header.Set("X-Webhook-Token", "secret")
+		w := httptest.NewRecorder()
+		webhookHandler(cfg, buf)(w, req)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want %d", w.Code, http.StatusAccepted)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		max         int
+		triageLabel string
+		seed        []Alert // already in the window before the request
+		batch       []Alert
+		wantDelta   int64
+		wantSize    int
+	}{
+		{
+			name:      "duplicate and refused alerts count once",
+			max:       1,
+			batch:     []Alert{{Fingerprint: "a"}, {Fingerprint: "a"}, {Fingerprint: "b"}},
+			wantDelta: 1,
+			wantSize:  1,
+		},
+		{
+			name:      "batch of duplicates only does not move the counter",
+			max:       0,
+			seed:      []Alert{{Fingerprint: "a"}},
+			batch:     []Alert{{Fingerprint: "a"}, {Fingerprint: "a"}},
+			wantDelta: 0,
+			wantSize:  1,
+		},
+		{
+			name:      "batch refused by a full window does not move the counter",
+			max:       1,
+			seed:      []Alert{{Fingerprint: "a"}},
+			batch:     []Alert{{Fingerprint: "b"}, {Fingerprint: "c"}},
+			wantDelta: 0,
+			wantSize:  1,
+		},
+		{
+			name:        "resolved and label-filtered alerts are not counted",
+			max:         0,
+			triageLabel: "triage",
+			batch:       []Alert{{Status: "resolved", Fingerprint: "r"}, {Fingerprint: "u", Labels: map[string]string{"triage": "false"}}},
+			wantDelta:   0,
+			wantSize:    0,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{WebhookToken: "secret", MaxAlerts: tt.max, TriageLabel: tt.triageLabel}
+			buf := &buffer{max: tt.max}
+			buf.add(tt.seed)
+			before := metrics.alertsReceived.Load()
+
+			post(t, &cfg, buf, payload(t, tt.batch...))
+
+			if got := metrics.alertsReceived.Load() - before; got != tt.wantDelta {
+				t.Errorf("counter delta = %d, want %d", got, tt.wantDelta)
+			}
+			if got := len(buf.take(time.Now(), 0, 0)); got != tt.wantSize {
+				t.Errorf("buffered = %d, want %d", got, tt.wantSize)
+			}
+		})
 	}
 }
 

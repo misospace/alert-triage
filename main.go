@@ -208,11 +208,11 @@ type buffer struct {
 // each copy duplicates its bullet in the digest and inflates every count the
 // operator reads, including "processing N alerts into M groups". The first
 // copy is kept, so StartsAt stays the one correlation windowing expects.
-// It returns how many alerts were refused because the window is full. Refusing
-// the newest is deliberate: the alerts that opened the window are the ones that
-// explain a cascade, so evicting them to make room for the tail would discard
-// the trigger and keep the collateral.
-func (b *buffer) add(alerts []Alert) (rejected int) {
+// It returns how many alerts it admitted and how many were refused because the
+// window is full. Refusing the newest is deliberate: the alerts that opened the
+// window are the ones that explain a cascade, so evicting them to make room for
+// the tail would discard the trigger and keep the collateral.
+func (b *buffer) add(alerts []Alert) (accepted, rejected int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.alerts) == 0 {
@@ -232,8 +232,9 @@ func (b *buffer) add(alerts []Alert) (rejected int) {
 		}
 		b.seen[id] = true
 		b.alerts = append(b.alerts, a)
+		accepted++
 	}
-	return rejected
+	return accepted, rejected
 }
 
 // take returns the buffered alerts if the window is due, clearing the buffer.
@@ -411,9 +412,11 @@ func webhookHandler(cfg *Config, buf *buffer) http.HandlerFunc {
 		if len(firing) > 0 {
 			// Count alerts that survived the label gate and made it into the
 			// buffer, not the raw payload: a deluge of already-resolved
-			// alerts must not look like a busy day on the dashboard.
-			metrics.observeAlerts(len(firing))
-			if rejected := buf.add(firing); rejected > 0 {
+			// alerts must not look like a busy day on the dashboard, and
+			// neither should re-sent copies or alerts refused by a full window.
+			accepted, rejected := buf.add(firing)
+			metrics.observeAlerts(accepted)
+			if rejected > 0 {
 				logf("webhook: window full at %d alerts, refused %d", cfg.MaxAlerts, rejected)
 			}
 		}
