@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -1632,12 +1633,7 @@ func Deliver(ctx context.Context, cfg *Config, r Report) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.DiscordURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := postDiscord(ctx, &http.Client{Timeout: 20 * time.Second}, cfg.DiscordURL, body)
 	if err != nil {
 		return err
 	}
@@ -1650,6 +1646,71 @@ func Deliver(ctx context.Context, cfg *Config, r Report) error {
 	// channel must not roll the freshness clock forward.
 	metrics.markFlushed()
 	return nil
+}
+
+// discordRetryMaxWait bounds how long a delivery waits out a Discord rate-limit
+// hint. The flush loop delivers serially, so an unbounded wait would stall every
+// later digest and could overrun a shutdown deadline; a hint past this cap is
+// left as a final failure rather than slept through. Var so tests shrink it.
+var discordRetryMaxWait = 10 * time.Second //nolint:gochecknoglobals
+
+// postDiscord posts a digest body, retrying a single rate-limit rejection after
+// the hint Discord supplies. Only 429 is retried: any other >=300 is returned
+// unchanged so a genuine delivery failure is never masked by retries. The wait
+// honors caller cancellation and is capped at discordRetryMaxWait; a 429 with
+// no positive hint, or one longer than the cap, is returned as a final response
+// rather than hammered. The caller owns the returned Body.
+func postDiscord(ctx context.Context, client *http.Client, url string, body []byte) (*http.Response, error) {
+	attempt := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return client.Do(req)
+	}
+	resp, err := attempt()
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return resp, nil
+	}
+	wait, ok := discordRetryHint(resp)
+	resp.Body.Close()
+	if !ok {
+		resp.Body = http.NoBody
+		return resp, nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+	return attempt()
+}
+
+// discordRetryHint reads when Discord wants a retry from a 429: the Retry-After
+// header first, then the JSON retry_after field, both in (possibly fractional)
+// seconds. ok=false unless it yields a positive duration within the cap, so an
+// absent, malformed, or over-long hint becomes a final failure, not a wait.
+func discordRetryHint(resp *http.Response) (time.Duration, bool) {
+	maxSecs := discordRetryMaxWait.Seconds()
+	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+		if secs, err := strconv.ParseFloat(v, 64); err == nil && secs > 0 && secs <= maxSecs {
+			return time.Duration(secs * float64(time.Second)), true
+		}
+	}
+	var payload struct {
+		RetryAfter float64 `json:"retry_after"`
+	}
+	if raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10)); err == nil &&
+		json.Unmarshal(raw, &payload) == nil && payload.RetryAfter > 0 && payload.RetryAfter <= maxSecs {
+		return time.Duration(payload.RetryAfter * float64(time.Second)), true
+	}
+	return 0, false
 }
 
 // prArmSlot serialises the PR write arm across callers: two flushes must
