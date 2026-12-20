@@ -514,7 +514,7 @@ func TestWebhookCountsOnlyBufferedAlerts(t *testing.T) {
 			name:        "resolved and label-filtered alerts are not counted",
 			max:         0,
 			triageLabel: "triage",
-			batch:       []Alert{{Status: "resolved", Fingerprint: "r"}, {Fingerprint: "u", Labels: map[string]string{"triage": "false"}}},
+			batch:       []Alert{{Status: "resolved", Fingerprint: "r", Labels: map[string]string{"triage": "true"}}, {Fingerprint: "u", Labels: map[string]string{"triage": "false"}}},
 			wantDelta:   0,
 			wantSize:    0,
 		},
