@@ -374,15 +374,51 @@ func TestDeliver429HintOverCapIsFinal(t *testing.T) {
 	}
 }
 
+// The Retry-After header takes precedence over the body hint: an over-cap
+// header stays a final failure even when the body promises a shorter wait,
+// so a contradicting pair cannot smuggle in a retry (#431).
+func TestDeliver429OverCapHeaderBeatsBodyHint(t *testing.T) {
+	orig := discordRetryMaxWait
+	discordRetryMaxWait = 50 * time.Millisecond
+	t.Cleanup(func() { discordRetryMaxWait = orig })
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		hits.Add(1)
+		w.Header().Set("Retry-After", "0.2")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"message":"slow down","retry_after":0.01}`)
+	}))
+	defer srv.Close()
+
+	cfg := Config{DiscordURL: srv.URL}
+	rpt := Report{Group: Group{Key: "sig", Alerts: []Alert{{Fingerprint: "fp-1"}}}}
+	start := time.Now()
+	if err := Deliver(context.Background(), &cfg, rpt); err == nil {
+		t.Fatal("expected a final delivery error for an over-cap header hint")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("expected exactly 1 POST (no wait, no retry), got %d", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("over-cap header hint should fail fast, took %v", elapsed)
+	}
+}
+
 // Cancelling the caller during the retry wait aborts promptly without a second
 // POST, so a rate-limit wait cannot overrun a shutdown deadline (#431).
 func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	var hits atomic.Int32
+	rejected := make(chan struct{})
+	var rejectOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		hits.Add(1)
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusTooManyRequests)
+		rejectOnce.Do(func() { close(rejected) })
 	}))
 	defer srv.Close()
 
@@ -390,8 +426,9 @@ func TestDeliverContextCancelledDuringRetryWait(t *testing.T) {
 	rpt := Report{Group: Group{Key: "sig", Alerts: []Alert{{Fingerprint: "fp-1"}}}}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		<-rejected
 		cancel()
 	}()
 

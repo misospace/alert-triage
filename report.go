@@ -1699,7 +1699,12 @@ func postDiscord(ctx context.Context, client *http.Client, url string, body []by
 func discordRetryHint(resp *http.Response) (time.Duration, bool) {
 	maxSecs := discordRetryMaxWait.Seconds()
 	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
-		if secs, err := strconv.ParseFloat(v, 64); err == nil && secs > 0 && secs <= maxSecs {
+		if secs, err := strconv.ParseFloat(v, 64); err == nil && secs > 0 {
+			// A positive numeric header is authoritative: an over-cap one is final,
+			// not a chance to trust a shorter, contradicting body hint.
+			if secs > maxSecs {
+				return 0, false
+			}
 			return time.Duration(secs * float64(time.Second)), true
 		}
 	}
