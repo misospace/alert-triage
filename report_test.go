@@ -249,9 +249,24 @@ func TestDeliverUnCancelledContextCompletes(t *testing.T) {
 	}
 }
 
+// recordRetryWaits captures the duration each retry wait was asked to sleep, so
+// a test can prove the hint was honored rather than retried immediately (#431).
+func recordRetryWaits(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var waits []time.Duration
+	orig := discordRetryWait
+	discordRetryWait = func(ctx context.Context, wait time.Duration) error {
+		waits = append(waits, wait)
+		return orig(ctx, wait)
+	}
+	t.Cleanup(func() { discordRetryWait = orig })
+	return &waits
+}
+
 // A rate-limited delivery (429) with a usable retry hint is retried once and,
 // when the retry succeeds, counts as a single successful delivery (#431).
 func TestDeliverRetries429AfterHint(t *testing.T) {
+	waits := recordRetryWaits(t)
 	var hits atomic.Int32
 	var delivered atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +289,9 @@ func TestDeliverRetries429AfterHint(t *testing.T) {
 	if got := hits.Load(); got != 2 {
 		t.Errorf("expected exactly 2 POSTs (429 then success), got %d", got)
 	}
+	if len(*waits) != 1 || (*waits)[0] != 20*time.Millisecond {
+		t.Errorf("expected one retry wait of the 20ms header hint, got %v", *waits)
+	}
 	if s, _ := delivered.Load().(string); !strings.Contains(s, "sig-rl") {
 		t.Error("expected the digest body on the successful retry")
 	}
@@ -281,6 +299,7 @@ func TestDeliverRetries429AfterHint(t *testing.T) {
 
 // With no Retry-After header, the JSON retry_after field is honored instead (#431).
 func TestDeliverRetries429FromBodyHint(t *testing.T) {
+	waits := recordRetryWaits(t)
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
@@ -301,6 +320,9 @@ func TestDeliverRetries429FromBodyHint(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Errorf("expected exactly 2 POSTs, got %d", got)
+	}
+	if len(*waits) != 1 || (*waits)[0] != 20*time.Millisecond {
+		t.Errorf("expected one retry wait of the 20ms body hint, got %v", *waits)
 	}
 }
 
