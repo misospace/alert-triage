@@ -32,10 +32,11 @@ type triageMetrics struct {
 
 var metrics = &triageMetrics{}
 
-// observeAlerts records the number of firing alerts accepted by /webhook.
-// It is called after the TriageLabel gate, so dropped alerts are deliberately
-// not counted here — they are surfaced through cfg.DroppedByLabel so a label
-// rule typo is visible without waiting on Prometheus.
+// observeAlerts records firing alerts admitted into the window buffer. The
+// webhook passes buffer.add's accepted count, so label-gate drops, duplicate
+// re-sends and alerts refused by a full window are not counted; label drops
+// surface through cfg.DroppedByLabel so a rule typo stays visible without
+// waiting on Prometheus.
 func (m *triageMetrics) observeAlerts(n int) {
 	if n > 0 {
 		m.alertsReceived.Add(int64(n))
@@ -95,7 +96,7 @@ func (m *triageMetrics) writePrometheus(w io.Writer) {
 	}{
 		{
 			"alert_triage_alerts_received_total",
-			"Total firing alerts accepted by the webhook after the TriageLabel gate.",
+			"Total firing alerts admitted into the window buffer, after the TriageLabel gate and buffer dedup/cap.",
 			"counter",
 			m.alertsReceived.Load(),
 		},
