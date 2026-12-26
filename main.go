@@ -112,7 +112,7 @@ func loadConfig() Config {
 	return Config{
 		ListenAddr:           envDefault("LISTEN_ADDR", ":8080"),
 		WebhookToken:         os.Getenv("WEBHOOK_TOKEN"),
-		MaxAlerts:            envInt("MAX_ALERTS", 500),
+		MaxAlerts:            envPositiveInt("MAX_ALERTS", 500),
 		MaxGroups:            envInt("MAX_GROUPS", 12),
 		NarrateConcurrency:   envInt("NARRATE_CONCURRENCY", 2),
 		PodLogConcurrency:    envInt("POD_LOG_CONCURRENCY", DefaultPodLogConcurrency),
@@ -122,8 +122,8 @@ func loadConfig() Config {
 		APIFormat:            envDefault("API_FORMAT", "openai"),
 		DiscordURL:           os.Getenv("DISCORD_WEBHOOK_URL"),
 		HistoryPath:          envDefault("HISTORY_PATH", "/data/history.jsonl"),
-		FlushDelay:           envDuration("FLUSH_DELAY", 3*time.Minute),
-		MaxWindow:            envDuration("MAX_WINDOW", 10*time.Minute),
+		FlushDelay:           envPositiveDuration("FLUSH_DELAY", 3*time.Minute),
+		MaxWindow:            envPositiveDuration("MAX_WINDOW", 10*time.Minute),
 		CorrelateSlack:       envDuration("CORRELATE_SLACK", 5*time.Minute),
 		EvidenceWindow:       envDuration("EVIDENCE_WINDOW", 30*time.Minute),
 		Retention:            envDuration("RETENTION", 7*24*time.Hour),
@@ -721,6 +721,25 @@ func envInt(key string, fallback int) int {
 	}
 	logf("bad integer for %s=%q, using %d", key, v, fallback)
 	return fallback
+}
+
+// Reject non-positive values: they would disable the buffer cap / flush window (#437).
+func envPositiveInt(key string, fallback int) int {
+	n := envInt(key, fallback)
+	if n <= 0 {
+		logf("%s=%q must be positive, using %d", key, os.Getenv(key), fallback)
+		return fallback
+	}
+	return n
+}
+
+func envPositiveDuration(key string, fallback time.Duration) time.Duration {
+	d := envDuration(key, fallback)
+	if d <= 0 {
+		logf("%s=%q must be positive, using %s", key, os.Getenv(key), fallback)
+		return fallback
+	}
+	return d
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {
