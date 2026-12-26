@@ -195,7 +195,15 @@ var basicAuthCredentialRun = regexp.MustCompile(`[A-Za-z0-9+/_-]+`)
 // non-letter, or after a percent-encoded token — so a word glued to letters
 // is not a scheme word ("core.subbasic"). The match starts at the glue,
 // which is the context the next pass reads the credential with.
-var tailEndsInSchemeWord = regexp.MustCompile(`(?i)(?:(?:%[0-9A-Fa-f]{2})+[^A-Za-z]?|[^A-Za-z])(?:basic|authorization)$`)
+// schemeWordAlternation is the one spelling of the scheme/header word list
+// every pattern that reads it compiles. The words are credential context:
+// tailEndsInSchemeWord, gluedSchemeWordSuffix and embeddedSchemeWord must
+// recognise the same set or one pass's kept context becomes another pass's
+// orphaned credential, so the list lives here rather than being retyped
+// per pattern.
+const schemeWordAlternation = `basic|authorization`
+
+var tailEndsInSchemeWord = regexp.MustCompile(`(?i)(?:(?:%[0-9A-Fa-f]{2})+[^A-Za-z]?|[^A-Za-z])(?:` + schemeWordAlternation + `)$`)
 
 // embeddedSchemeWord is a scheme word found inside a credential run rather
 // than before it. The base64 alphabet admits "+", "/", "_", "-" and digits,
@@ -203,7 +211,7 @@ var tailEndsInSchemeWord = regexp.MustCompile(`(?i)(?:(?:%[0-9A-Fa-f]{2})+[^A-Za
 // word's letters decode along with the credential. A run that passes the
 // decode gate may therefore carry a scheme word inside it; that word is the
 // context the credential behind it needs, so it is cut out and re-emitted.
-var embeddedSchemeWord = regexp.MustCompile(`(?i)basic|authorization`)
+var embeddedSchemeWord = regexp.MustCompile(`(?i)` + schemeWordAlternation)
 
 // credentialAlphabets are the two base64 alphabets a client may have used
 // to encode a credential. The char strings drive the clean-head scan in
@@ -249,9 +257,9 @@ func safeTail(tail string) string {
 }
 
 // gluedSchemeWordSuffix matches a run that ends on a scheme or header word,
-// the shape splitGluedSchemeWord cuts. The word list must stay in step with
-// tailEndsInSchemeWord, which reads the same words at a tail's end.
-var gluedSchemeWordSuffix = regexp.MustCompile(`(?i)(?:basic|authorization)$`)
+// the shape splitGluedSchemeWord cuts. It reads the same word list as
+// tailEndsInSchemeWord, from schemeWordAlternation.
+var gluedSchemeWordSuffix = regexp.MustCompile(`(?i)(?:` + schemeWordAlternation + `)$`)
 
 // schemeGlue is the glue a credential can carry before or after a scheme
 // word it is glued to: the pattern padding and word-chain separators
