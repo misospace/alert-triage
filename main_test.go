@@ -582,6 +582,73 @@ func TestLoadConfigCustom(t *testing.T) {
 	}
 }
 
+func TestLoadConfigPositiveOnly(t *testing.T) {
+	cases := []struct {
+		key   string
+		value string
+		check func(t *testing.T, cfg *Config)
+	}{
+		{"MAX_ALERTS", "-1", func(t *testing.T, cfg *Config) {
+			if cfg.MaxAlerts != 500 {
+				t.Errorf("MaxAlerts = %d, want 500", cfg.MaxAlerts)
+			}
+		}},
+		{"MAX_ALERTS", "0", func(t *testing.T, cfg *Config) {
+			if cfg.MaxAlerts != 500 {
+				t.Errorf("MaxAlerts = %d, want 500", cfg.MaxAlerts)
+			}
+		}},
+		{"MAX_ALERTS", "250", func(t *testing.T, cfg *Config) {
+			if cfg.MaxAlerts != 250 {
+				t.Errorf("MaxAlerts = %d, want 250", cfg.MaxAlerts)
+			}
+		}},
+		{"FLUSH_DELAY", "-1m", func(t *testing.T, cfg *Config) {
+			if cfg.FlushDelay != 3*time.Minute {
+				t.Errorf("FlushDelay = %v, want 3m", cfg.FlushDelay)
+			}
+		}},
+		{"FLUSH_DELAY", "0", func(t *testing.T, cfg *Config) {
+			if cfg.FlushDelay != 3*time.Minute {
+				t.Errorf("FlushDelay = %v, want 3m", cfg.FlushDelay)
+			}
+		}},
+		{"FLUSH_DELAY", "90s", func(t *testing.T, cfg *Config) {
+			if cfg.FlushDelay != 90*time.Second {
+				t.Errorf("FlushDelay = %v, want 90s", cfg.FlushDelay)
+			}
+		}},
+		{"MAX_WINDOW", "-5m", func(t *testing.T, cfg *Config) {
+			if cfg.MaxWindow != 10*time.Minute {
+				t.Errorf("MaxWindow = %v, want 10m", cfg.MaxWindow)
+			}
+		}},
+		{"MAX_WINDOW", "-60", func(t *testing.T, cfg *Config) {
+			if cfg.MaxWindow != 10*time.Minute {
+				t.Errorf("MaxWindow = %v, want 10m", cfg.MaxWindow)
+			}
+		}},
+		{"MAX_WINDOW", "0", func(t *testing.T, cfg *Config) {
+			if cfg.MaxWindow != 10*time.Minute {
+				t.Errorf("MaxWindow = %v, want 10m", cfg.MaxWindow)
+			}
+		}},
+		{"MAX_WINDOW", "20m", func(t *testing.T, cfg *Config) {
+			if cfg.MaxWindow != 20*time.Minute {
+				t.Errorf("MaxWindow = %v, want 20m", cfg.MaxWindow)
+			}
+		}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.key+"="+tt.value, func(t *testing.T) {
+			os.Setenv(tt.key, tt.value)
+			defer os.Unsetenv(tt.key)
+			cfg := loadConfig()
+			tt.check(t, &cfg)
+		})
+	}
+}
+
 // TestShutdownDrainFlushesBuffer verifies that the graceful-shutdown drain
 // logic flushes buffered alerts instead of silently dropping them.  This is
 // the regression test for issue #11: on SIGTERM the process must drain the
