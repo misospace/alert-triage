@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -113,7 +114,7 @@ func loadConfig() Config {
 		ListenAddr:           envDefault("LISTEN_ADDR", ":8080"),
 		WebhookToken:         os.Getenv("WEBHOOK_TOKEN"),
 		MaxAlerts:            envPositiveInt("MAX_ALERTS", 500),
-		MaxGroups:            envInt("MAX_GROUPS", 12),
+		MaxGroups:            envPositiveInt("MAX_GROUPS", 12),
 		NarrateConcurrency:   envInt("NARRATE_CONCURRENCY", 2),
 		PodLogConcurrency:    envInt("POD_LOG_CONCURRENCY", DefaultPodLogConcurrency),
 		LiteLLMURL:           envDefault("LITELLM_URL", ""),
@@ -124,10 +125,10 @@ func loadConfig() Config {
 		HistoryPath:          envDefault("HISTORY_PATH", "/data/history.jsonl"),
 		FlushDelay:           envPositiveDuration("FLUSH_DELAY", 3*time.Minute),
 		MaxWindow:            envPositiveDuration("MAX_WINDOW", 10*time.Minute),
-		CorrelateSlack:       envDuration("CORRELATE_SLACK", 5*time.Minute),
-		EvidenceWindow:       envDuration("EVIDENCE_WINDOW", 30*time.Minute),
-		Retention:            envDuration("RETENTION", 7*24*time.Hour),
-		NarrateTimeout:       envDuration("NARRATE_TIMEOUT", 120*time.Second),
+		CorrelateSlack:       envPositiveDuration("CORRELATE_SLACK", 5*time.Minute),
+		EvidenceWindow:       envPositiveDuration("EVIDENCE_WINDOW", 30*time.Minute),
+		Retention:            envPositiveDuration("RETENTION", 7*24*time.Hour),
+		NarrateTimeout:       envPositiveDuration("NARRATE_TIMEOUT", 120*time.Second),
 		TriageLabel:          os.Getenv("TRIAGE_LABEL"),
 		Cluster:              os.Getenv("CLUSTER"),
 		MetricsURL:           os.Getenv("METRICS_URL"),
@@ -723,7 +724,7 @@ func envInt(key string, fallback int) int {
 	return fallback
 }
 
-// Reject non-positive values: they would disable the buffer cap / flush window (#437).
+// Reject non-positive values: they would silently disable a cap or window (#437, #440).
 func envPositiveInt(key string, fallback int) int {
 	n := envInt(key, fallback)
 	if n <= 0 {
@@ -750,7 +751,13 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	if d, err := time.ParseDuration(v); err == nil {
 		return d
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		// A bare integer is seconds; bound it before multiplying or the
+		// product wraps int64 and a large negative input returns positive.
+		if secs > math.MaxInt64/int64(time.Second) || secs < math.MinInt64/int64(time.Second) {
+			logf("duration for %s=%q out of range, using %s", key, v, fallback)
+			return fallback
+		}
 		return time.Duration(secs) * time.Second
 	}
 	logf("bad duration for %s=%q, using %s", key, v, fallback)

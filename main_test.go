@@ -28,6 +28,11 @@ func TestEnvDuration(t *testing.T) {
 		{"invalid value", "abc", 15 * time.Minute},
 		{"zero", "0", 0},
 		{"negative", "-10s", -10 * time.Second},
+		{"integer seconds largest in range", "9223372036", 9223372036 * time.Second},
+		{"integer seconds smallest in range", "-9223372036", -9223372036 * time.Second},
+		{"integer seconds overflow positive", "9223372037", 15 * time.Minute},
+		{"integer seconds overflow negative", "-9223372037", 15 * time.Minute},
+		{"integer seconds wraps positive", "-18446744073", 15 * time.Minute},
 	}
 
 	for _, tt := range tests {
@@ -636,6 +641,91 @@ func TestLoadConfigPositiveOnly(t *testing.T) {
 		{"MAX_WINDOW", "20m", func(t *testing.T, cfg *Config) {
 			if cfg.MaxWindow != 20*time.Minute {
 				t.Errorf("MaxWindow = %v, want 20m", cfg.MaxWindow)
+			}
+		}},
+		{"MAX_GROUPS", "-1", func(t *testing.T, cfg *Config) {
+			if cfg.MaxGroups != 12 {
+				t.Errorf("MaxGroups = %d, want 12", cfg.MaxGroups)
+			}
+		}},
+		{"MAX_GROUPS", "0", func(t *testing.T, cfg *Config) {
+			if cfg.MaxGroups != 12 {
+				t.Errorf("MaxGroups = %d, want 12", cfg.MaxGroups)
+			}
+		}},
+		{"MAX_GROUPS", "20", func(t *testing.T, cfg *Config) {
+			if cfg.MaxGroups != 20 {
+				t.Errorf("MaxGroups = %d, want 20", cfg.MaxGroups)
+			}
+		}},
+		{"CORRELATE_SLACK", "-10m", func(t *testing.T, cfg *Config) {
+			if cfg.CorrelateSlack != 5*time.Minute {
+				t.Errorf("CorrelateSlack = %v, want 5m", cfg.CorrelateSlack)
+			}
+		}},
+		{"CORRELATE_SLACK", "0", func(t *testing.T, cfg *Config) {
+			if cfg.CorrelateSlack != 5*time.Minute {
+				t.Errorf("CorrelateSlack = %v, want 5m", cfg.CorrelateSlack)
+			}
+		}},
+		{"CORRELATE_SLACK", "10m", func(t *testing.T, cfg *Config) {
+			if cfg.CorrelateSlack != 10*time.Minute {
+				t.Errorf("CorrelateSlack = %v, want 10m", cfg.CorrelateSlack)
+			}
+		}},
+		{"EVIDENCE_WINDOW", "-30m", func(t *testing.T, cfg *Config) {
+			if cfg.EvidenceWindow != 30*time.Minute {
+				t.Errorf("EvidenceWindow = %v, want 30m", cfg.EvidenceWindow)
+			}
+		}},
+		{"EVIDENCE_WINDOW", "0", func(t *testing.T, cfg *Config) {
+			if cfg.EvidenceWindow != 30*time.Minute {
+				t.Errorf("EvidenceWindow = %v, want 30m", cfg.EvidenceWindow)
+			}
+		}},
+		{"EVIDENCE_WINDOW", "45m", func(t *testing.T, cfg *Config) {
+			if cfg.EvidenceWindow != 45*time.Minute {
+				t.Errorf("EvidenceWindow = %v, want 45m", cfg.EvidenceWindow)
+			}
+		}},
+		{"RETENTION", "-24h", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "0", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "48h", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 48*time.Hour {
+				t.Errorf("Retention = %v, want 48h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "-18446744073", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "9223372037", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
+			}
+		}},
+		{"NARRATE_TIMEOUT", "-60s", func(t *testing.T, cfg *Config) {
+			if cfg.NarrateTimeout != 120*time.Second {
+				t.Errorf("NarrateTimeout = %v, want 120s", cfg.NarrateTimeout)
+			}
+		}},
+		{"NARRATE_TIMEOUT", "0", func(t *testing.T, cfg *Config) {
+			if cfg.NarrateTimeout != 120*time.Second {
+				t.Errorf("NarrateTimeout = %v, want 120s", cfg.NarrateTimeout)
+			}
+		}},
+		{"NARRATE_TIMEOUT", "90s", func(t *testing.T, cfg *Config) {
+			if cfg.NarrateTimeout != 90*time.Second {
+				t.Errorf("NarrateTimeout = %v, want 90s", cfg.NarrateTimeout)
 			}
 		}},
 	}
