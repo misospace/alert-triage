@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -750,7 +751,13 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	if d, err := time.ParseDuration(v); err == nil {
 		return d
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		// A bare integer is seconds; bound it before multiplying or the
+		// product wraps int64 and a large negative input returns positive.
+		if secs > math.MaxInt64/int64(time.Second) || secs < math.MinInt64/int64(time.Second) {
+			logf("duration for %s=%q out of range, using %s", key, v, fallback)
+			return fallback
+		}
 		return time.Duration(secs) * time.Second
 	}
 	logf("bad duration for %s=%q, using %s", key, v, fallback)

@@ -28,6 +28,11 @@ func TestEnvDuration(t *testing.T) {
 		{"invalid value", "abc", 15 * time.Minute},
 		{"zero", "0", 0},
 		{"negative", "-10s", -10 * time.Second},
+		{"integer seconds largest in range", "9223372036", 9223372036 * time.Second},
+		{"integer seconds smallest in range", "-9223372036", -9223372036 * time.Second},
+		{"integer seconds overflow positive", "9223372037", 15 * time.Minute},
+		{"integer seconds overflow negative", "-9223372037", 15 * time.Minute},
+		{"integer seconds wraps positive", "-18446744073", 15 * time.Minute},
 	}
 
 	for _, tt := range tests {
@@ -696,6 +701,16 @@ func TestLoadConfigPositiveOnly(t *testing.T) {
 		{"RETENTION", "48h", func(t *testing.T, cfg *Config) {
 			if cfg.Retention != 48*time.Hour {
 				t.Errorf("Retention = %v, want 48h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "-18446744073", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
+			}
+		}},
+		{"RETENTION", "9223372037", func(t *testing.T, cfg *Config) {
+			if cfg.Retention != 168*time.Hour {
+				t.Errorf("Retention = %v, want 168h", cfg.Retention)
 			}
 		}},
 		{"NARRATE_TIMEOUT", "-60s", func(t *testing.T, cfg *Config) {
