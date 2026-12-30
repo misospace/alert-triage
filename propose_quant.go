@@ -16,6 +16,29 @@ var (
 	plainRe   = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)$`)
 )
 
+// quantityUnits lists every suffix decodeQuantity accepts, largest first,
+// with its byte multiplier. multiplier looks a suffix up here and
+// encodeQuantity walks it in order, so the two directions share one table
+// and cannot drift. Binary sizes are powers of two; decimal sizes are
+// powers of 1000.
+var quantityUnits = []struct {
+	suffix string
+	size   float64
+}{
+	{"Ei", 1 << 60},
+	{"E", 1000 * 1000 * 1000 * 1000 * 1000 * 1000},
+	{"Pi", 1 << 50},
+	{"P", 1000 * 1000 * 1000 * 1000 * 1000},
+	{"Ti", 1 << 40},
+	{"T", 1000 * 1000 * 1000 * 1000},
+	{"Gi", 1 << 30},
+	{"G", 1000 * 1000 * 1000},
+	{"Mi", 1 << 20},
+	{"M", 1000 * 1000},
+	{"Ki", 1 << 10},
+	{"K", 1000},
+}
+
 // decodeQuantity parses a Kubernetes resource quantity string into a raw byte
 // count. Supported suffixes are the standard binary Ki/Mi/Gi/Ti/Pi/Ei and
 // decimal SI K/M/G/T/P/E sets.
@@ -25,20 +48,22 @@ func decodeQuantity(s string) (float64, bool) {
 		return 0, false
 	}
 	if m := decimalRe.FindStringSubmatch(s); m != nil {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil {
-			return 0, false
-		}
-		return scaleBytes(v, multiplier(m[2]))
+		return parseScaled(m[1], m[2])
 	}
 	if m := plainRe.FindStringSubmatch(s); m != nil {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil {
-			return 0, false
-		}
-		return scaleBytes(v, 1)
+		return parseScaled(m[1], "")
 	}
 	return 0, false
+}
+
+// parseScaled parses a mantissa and scales it by its suffix's multiplier;
+// an empty suffix scales by 1.
+func parseScaled(mantissa, suffix string) (float64, bool) {
+	v, err := strconv.ParseFloat(mantissa, 64)
+	if err != nil {
+		return 0, false
+	}
+	return scaleBytes(v, multiplier(suffix))
 }
 
 // scaleBytes applies a suffix multiplier and rejects a non-finite result: an
@@ -74,31 +99,10 @@ func scaleWithinBounds(current, max float64) float64 {
 }
 
 func multiplier(unit string) float64 {
-	switch unit {
-	case "Ki":
-		return 1024
-	case "Mi":
-		return 1024 * 1024
-	case "Gi":
-		return 1024 * 1024 * 1024
-	case "Ti":
-		return 1024 * 1024 * 1024 * 1024
-	case "Pi":
-		return 1024 * 1024 * 1024 * 1024 * 1024
-	case "Ei":
-		return 1024 * 1024 * 1024 * 1024 * 1024 * 1024
-	case "K":
-		return 1000
-	case "M":
-		return 1000 * 1000
-	case "G":
-		return 1000 * 1000 * 1000
-	case "T":
-		return 1000 * 1000 * 1000 * 1000
-	case "P":
-		return 1000 * 1000 * 1000 * 1000 * 1000
-	case "E":
-		return 1000 * 1000 * 1000 * 1000 * 1000 * 1000
+	for _, u := range quantityUnits {
+		if u.suffix == unit {
+			return u.size
+		}
 	}
 	// Anything reaching here falls through with a multiplier of 1. decimalRe
 	// must never accept a suffix this switch does not know: an unknown suffix
@@ -114,20 +118,12 @@ func encodeQuantity(v float64) (string, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return "", false
 	}
-	steps := []struct {
-		unit string
-		size float64
-	}{
-		{"Ei", 1024 * 1024 * 1024 * 1024 * 1024 * 1024},
-		{"Pi", 1024 * 1024 * 1024 * 1024 * 1024},
-		{"Ti", 1024 * 1024 * 1024 * 1024},
-		{"Gi", 1024 * 1024 * 1024},
-		{"Mi", 1024 * 1024},
-		{"Ki", 1024},
-	}
-	for _, s := range steps {
-		if v >= s.size {
-			return fmt.Sprintf("%s%s", strconv.FormatFloat(v/s.size, 'f', -1, 64), s.unit), true
+	// Only binary units: the decimal entries exist for decoding, and a
+	// count just under a binary threshold (say 1000 bytes) must stay a
+	// plain number rather than become "1K".
+	for _, u := range quantityUnits {
+		if strings.HasSuffix(u.suffix, "i") && v >= u.size {
+			return fmt.Sprintf("%s%s", strconv.FormatFloat(v/u.size, 'f', -1, 64), u.suffix), true
 		}
 	}
 	return strconv.FormatFloat(v, 'f', -1, 64), true
